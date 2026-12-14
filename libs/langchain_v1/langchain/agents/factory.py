@@ -21,6 +21,7 @@ from typing import (
     overload,
 )
 
+from langchain_core._api import warn_deprecated
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -43,8 +44,10 @@ from typing_extensions import TypedDict
 from langchain.agents._subagent_transformer import SubagentTransformer
 from langchain.agents.middleware._trace_policy import (
     _node_trace_policy,
+    _resolve,
     _resolved_transform,
 )
+from langchain.agents.middleware.internal_call_transformer import InternalCallTransformer
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     AgentState,
@@ -59,6 +62,7 @@ from langchain.agents.middleware.types import (
     ResponseT,
     StateT_co,
     ToolCallRequest,
+    omit_payload,
 )
 from langchain.agents.structured_output import (
     AutoStrategy,
@@ -169,16 +173,23 @@ def _scrub_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
 def _wrap_trace_kwargs(middleware: AgentMiddleware[Any, Any]) -> dict[str, Any]:
     """`traceable` kwargs for a middleware's `wrap_*` hook spans.
 
-    The `_scrub_inputs` baseline (strip the unserializable `handler`/`runtime`) always
-    runs first; the effective `TracePolicy` (the middleware's own, else the process-wide
-    default) composes on top. The effective policy is resolved at call time, so a
-    `configure_trace_policy` call after `create_agent` still applies.
+    Resolve the policy at call time so a `configure_trace_policy` call after
+    `create_agent` still applies. Custom processors receive scrubbed inputs.
     """
-    process_inputs = _resolved_transform(middleware.trace_policy, "process_inputs")
-    process_outputs = _resolved_transform(middleware.trace_policy, "process_outputs")
+    policy = middleware.trace_policy
+
+    def process_inputs(inputs: dict[str, Any]) -> Any:
+        effective = _resolve(policy)
+        transform = effective.process_inputs if effective is not None else None
+        if transform is omit_payload:
+            # Avoid reading every request field just to discard the resulting dict.
+            return {}
+        scrubbed = _scrub_inputs(inputs)
+        return transform(scrubbed) if transform is not None else scrubbed
+
     return {
-        "process_inputs": lambda inputs: process_inputs(_scrub_inputs(inputs)),
-        "process_outputs": process_outputs,
+        "process_inputs": process_inputs,
+        "process_outputs": _resolved_transform(policy, "process_outputs"),
     }
 
 
@@ -1011,6 +1022,13 @@ def create_agent(
             on the compiled graph is: `ToolCallTransformer`, then any
             factories declared by middleware via
             `AgentMiddleware.transformers`, then any factories supplied here.
+
+            !!! warning "Deprecated"
+                Deprecated since langchain 1.7.0 and will be removed in 2.0.0,
+                along with `AgentMiddleware.transformers`. Stream transformers
+                only apply to event streaming (`stream_events(version="v3")`),
+                which is deprecated. To stream custom data, write it with
+                `get_stream_writer()` and read it with `stream_mode="custom"`.
 
     Returns:
         A compiled `StateGraph` that can be used for chat interactions.
@@ -1914,6 +1932,7 @@ def create_agent(
         config["metadata"]["lc_agent_name"] = name
 
     middleware_transformers = [t for m in middleware for t in getattr(m, "transformers", ())]
+    _warn_deprecated_transformers(middleware, transformers)
 
     return graph.compile(
         checkpointer=checkpointer,
@@ -1932,6 +1951,59 @@ def create_agent(
             ]
         ),
     ).with_config(config)
+
+
+_TRANSFORMERS_ADVICE = (
+    "Stream transformers only apply to event streaming "
+    '(`stream_events(version="v3")`), which is deprecated. To stream custom data, '
+    "write it with `langgraph.config.get_stream_writer()` and read it with "
+    '`stream_mode="custom"`. Migration guide: '
+    "https://docs.langchain.com/oss/python/migrate/event-streaming"
+)
+
+
+def _is_langchain_transformer(factory: TransformerFactory) -> bool:
+    """Whether `factory` is a stream transformer that langchain's own middleware installs.
+
+    `InternalCallTransformer` doesn't count: no langchain middleware registers it,
+    so a middleware that does is from outside langchain.
+    """
+    while isinstance(factory, functools.partial):
+        factory = factory.func
+    module = getattr(factory, "__module__", None) or ""
+    return factory is not InternalCallTransformer and module.partition(".")[0] == "langchain"
+
+
+def _warn_deprecated_transformers(
+    middleware: Sequence[AgentMiddleware[Any, Any]],
+    transformers: Sequence[TransformerFactory] | None,
+) -> None:
+    if transformers is not None:
+        warn_deprecated(
+            since="1.7.0",
+            removal="2.0.0",
+            message=(
+                "The `transformers` argument of `create_agent` was deprecated in langchain "
+                f"1.7.0 and will be removed in 2.0.0. {_TRANSFORMERS_ADVICE}"
+            ),
+            stacklevel=4,
+        )
+    declaring = dict.fromkeys(
+        type(m).__name__
+        for m in middleware
+        if not all(map(_is_langchain_transformer, getattr(m, "transformers", ())))
+    )
+    if declaring:
+        names = ", ".join(f"`{name}`" for name in declaring)
+        warn_deprecated(
+            since="1.7.0",
+            removal="2.0.0",
+            message=(
+                f"`AgentMiddleware.transformers` (declared by {names}) was deprecated in "
+                f"langchain 1.7.0 and will be removed in 2.0.0. {_TRANSFORMERS_ADVICE}"
+            ),
+            stacklevel=4,
+        )
 
 
 def _dedupe_transformers(
