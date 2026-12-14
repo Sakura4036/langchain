@@ -62,7 +62,7 @@ Run one runner per thread under one host and route all turns through it;
 this version does not implement distributed thread ownership. Keep thread IDs
 unique within the database and keep the worker tool registry compatible
 across restarts. Use a persistent LangGraph checkpointer if both the runner
-and the worker may restart. Queued jobs and terminal results live in SQLite;
+and the worker may restart. Queued jobs and terminal results live in the configured backend;
 the stable call key deduplicates enqueue and the checkpoint deduplicates
 consumed terminal results. A worker crash after claim is ambiguous: the
 operator may mark the job lost once the worker is confirmed stopped, but the
@@ -70,11 +70,57 @@ framework will not replay it automatically. Tools that make external writes
 should still be idempotent. UI notification delivery is separate from
 checkpoint consumption; reconnecting clients should reload the history.
 
-The reference backend is for local use. It does not provide tenant
+SQLite is the local reference. The backends do not provide tenant
 authorization, artifact storage, a retention policy, or a distributed worker
 lease. Use trusted private storage, avoid secrets in args or outputs, and treat
 tool output as data, not instructions. Native OpenAI and Anthropic async
 protocol support is out of scope for this patch.
+
+## Choose a task backend
+
+The `BackgroundToolBackend` protocol has four async methods: `submit`,
+`claim`, `finish`, and `completed`. The middleware and runner do not branch by
+backend type. The built-in adapters use synchronous clients in a thread, so
+you do not need to add a driver when using SQLite.
+
+- **SQLite:** use the configuration above with a local persistent file.
+- **PostgreSQL:** install `psycopg[binary,pool]` and supply an open synchronous
+  pool using tuple rows. A database role must be able to initialize the table
+  and indexes. Claiming uses `FOR UPDATE SKIP LOCKED`; the tool does not run
+  inside the SQL transaction.
+- **Redis:** install `redis` and supply a synchronous UTF-8 client.
+  An atomic Lua operation claims from the ordered queue for the worker's
+  registered tools; another writes the result and its per-thread index.
+  Configure AOF (for example `appendonly yes`, `appendfsync always` for the
+  strongest local write persistence), `noeviction`, and a durable volume.
+  Test your replication and failover policy separately; a different
+  fsync policy can lose recent writes after a crash. Redis is the task/result
+  store in this mode, not just a notification channel.
+
+```python
+import os
+
+from psycopg_pool import ConnectionPool
+from redis import Redis
+
+from langchain.agents.middleware import (
+    PostgresBackgroundToolBackend,
+    RedisBackgroundToolBackend,
+)
+
+# Pick one and keep its pool/client open while the runner and workers use it.
+pg_pool = ConnectionPool(os.environ["LC_BACKGROUND_POSTGRES_DSN"], min_size=0)
+pg_backend = PostgresBackgroundToolBackend(pg_pool, namespace="example-app")
+
+redis_client = Redis.from_url(os.environ["LC_BACKGROUND_REDIS_URL"])
+redis_backend = RedisBackgroundToolBackend(redis_client, namespace="example-app")
+```
+
+Use the same namespace across the agent and worker. Changing backend or
+namespace does not migrate old jobs. Keep the existing backend until its
+queue drains, or perform an explicit migration. Multiple workers can claim
+jobs, but the session runner still needs one owner per thread. The backend
+is separate from the LangGraph checkpointer.
 
 ## Offline demo and acceptance
 
@@ -100,3 +146,19 @@ for phase in submit worker deliver verify; do
     examples/background_tools/restart_smoke.py "$phase" "$directory" || break
 done
 ```
+
+The same integration tests run against SQLite and live PostgreSQL and Redis:
+
+```bash
+export LC_BACKGROUND_POSTGRES_DSN='postgresql://user@127.0.0.1:5432/testdb'
+export LC_BACKGROUND_REDIS_URL='redis://127.0.0.1:6379/0'
+uv run --no-sync --with 'psycopg[binary,pool]' --with redis \
+  pytest -q tests/integration_tests/agents/test_background_tool_backends.py
+```
+
+Use disposable test databases. To exercise backend-server restarts, repeat
+the four-phase smoke test with `--backend postgres` or `--backend redis`,
+using the same environment variable and temporary directory in every phase.
+Add the matching driver using `uv run --with 'psycopg[binary,pool]'` or
+`--with redis`. Restart only the disposable database after `submit` and after
+`worker`, before advancing to the next phase.

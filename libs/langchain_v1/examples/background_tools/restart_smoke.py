@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
-from collections.abc import Callable, Sequence
+import os
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +18,11 @@ from typing_extensions import override
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    BackgroundToolBackend,
     BackgroundToolMiddleware,
     BackgroundToolRunner,
+    PostgresBackgroundToolBackend,
+    RedisBackgroundToolBackend,
     SQLiteBackgroundToolBackend,
 )
 
@@ -45,9 +50,27 @@ def _require(message: str, *, condition: bool) -> None:
         raise RuntimeError(message)
 
 
-async def main(phase: str, directory: Path) -> None:
+@contextmanager
+def _backend(kind: str, directory: Path) -> Iterator[BackgroundToolBackend]:
+    namespace = f"restart:{directory.resolve()}"
+    if kind == "postgres":
+        from psycopg_pool import ConnectionPool  # noqa: PLC0415 - optional driver
+
+        with ConnectionPool(
+            os.environ["LC_BACKGROUND_POSTGRES_DSN"], min_size=0, max_size=4
+        ) as pool:
+            yield PostgresBackgroundToolBackend(pool, namespace=namespace)
+    elif kind == "redis":
+        from redis import Redis  # noqa: PLC0415 - optional driver
+
+        with Redis.from_url(os.environ["LC_BACKGROUND_REDIS_URL"]) as client:
+            yield RedisBackgroundToolBackend(client, namespace=namespace)
+    else:
+        yield SQLiteBackgroundToolBackend(directory / "jobs.sqlite3")
+
+
+async def main(phase: str, directory: Path, backend: BackgroundToolBackend) -> None:
     """Run one restart phase using the same durable files."""
-    backend = SQLiteBackgroundToolBackend(directory / "jobs.sqlite3")
     middleware = BackgroundToolMiddleware(backend, tools=[render])
     if phase == "worker":
         _require("No job survived the submit process", condition=await middleware.run_one())
@@ -101,5 +124,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["submit", "worker", "deliver", "verify"])
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--backend", choices=["sqlite", "postgres", "redis"], default="sqlite")
     args = parser.parse_args()
-    asyncio.run(main(args.phase, args.directory))
+    with _backend(args.backend, args.directory) as backend:
+        asyncio.run(main(args.phase, args.directory, backend))

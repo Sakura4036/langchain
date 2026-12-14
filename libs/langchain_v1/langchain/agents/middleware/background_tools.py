@@ -5,10 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import sqlite3
-from contextlib import closing
-from dataclasses import dataclass
-from threading import Lock
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -16,6 +12,12 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ValidationError
 from typing_extensions import override
 
+from langchain.agents.middleware.background_tool_backends import (
+    BackgroundToolBackend,
+    BackgroundToolJob,
+    BackgroundToolResult,
+    SQLiteBackgroundToolBackend,
+)
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     AgentState,
@@ -25,136 +27,13 @@ from langchain.agents.middleware.types import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-    from pathlib import Path
 
     from langgraph.graph.state import CompiledStateGraph
     from langgraph.runtime import Runtime
     from langgraph.types import Command
 
 
-@dataclass(frozen=True)
-class _Job:
-    id: str
-    name: str
-    args_json: str
-
-
-class SQLiteBackgroundToolBackend:
-    """Persist submitted jobs and terminal results in a local SQLite file.
-
-    This experimental backend supports a single host with a shared local file.
-    A claimed job whose worker dies is not automatically replayed: an external
-    side effect may already have happened. Reconcile it explicitly.
-
-    Args:
-        path: File path shared by the runner and its worker.
-    """
-
-    def __init__(self, path: Path) -> None:
-        """Configure the database; defer filesystem access to the first operation."""
-        self._path = path
-        self._schema_ready = False
-        self._schema_lock = Lock()
-
-    def _ensure_schema(self, db: sqlite3.Connection) -> None:
-        with self._schema_lock:
-            if self._schema_ready:
-                return
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS background_jobs (
-                    id TEXT PRIMARY KEY,
-                    thread_id TEXT NOT NULL,
-                    call_id TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    args TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'queued',
-                    output TEXT
-                )"""
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS background_jobs_thread "
-                "ON background_jobs(thread_id, status)"
-            )
-            self._schema_ready = True
-
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self._path)
-        db.row_factory = sqlite3.Row
-        try:
-            self._ensure_schema(db)
-        except sqlite3.Error:
-            db.close()
-            raise
-        return db
-
-    def _submit(self, job: _Job, thread_id: str, call_id: str) -> None:
-        with closing(self._connect()) as db, db:
-            db.execute(
-                "INSERT INTO background_jobs (id, thread_id, call_id, name, args) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                (job.id, thread_id, call_id, job.name, job.args_json),
-            )
-            row = db.execute("SELECT name, args FROM background_jobs WHERE id = ?", (job.id,))
-            if tuple(row.fetchone()) != (job.name, job.args_json):
-                msg = "Replayed background tool call has different arguments"
-                raise ValueError(msg)
-
-    def _claim(self, names: tuple[str, ...]) -> _Job | None:
-        if not names:
-            return None
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT id, name, args FROM background_jobs WHERE status = 'queued' "
-                "AND name IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT 1",
-                (json.dumps(names),),
-            ).fetchone()
-            if row is None:
-                return None
-            db.execute("UPDATE background_jobs SET status = 'running' WHERE id = ?", (row["id"],))
-            return _Job(row["id"], row["name"], row["args"])
-
-    def _finish(self, job_id: str, status: str, output: str) -> bool:
-        with closing(self._connect()) as db, db:
-            result = db.execute(
-                "UPDATE background_jobs SET status = ?, output = ? "
-                "WHERE id = ? AND status = 'running'",
-                (status, output, job_id),
-            )
-            return result.rowcount == 1
-
-    async def mark_worker_lost(self, job_id: str) -> bool:
-        """Mark an interrupted job without replaying its effects.
-
-        Args:
-            job_id: Job whose worker the operator has confirmed is no longer running.
-
-        Returns:
-            Whether a running job was marked as failed.
-        """
-        return await asyncio.to_thread(
-            self._finish, job_id, "failed", json.dumps({"error": "worker_lost_outcome_unknown"})
-        )
-
-    def _completed(self, thread_id: str, seen: set[str]) -> list[dict[str, Any]]:
-        with closing(self._connect()) as db:
-            rows = db.execute(
-                "SELECT id, call_id, name, status, output FROM background_jobs "
-                "WHERE thread_id = ? AND status IN ('succeeded', 'failed') ORDER BY rowid",
-                (thread_id,),
-            )
-            return [
-                {
-                    "type": "background_tool_result",
-                    "job_id": row["id"],
-                    "tool_call_id": row["call_id"],
-                    "tool": row["name"],
-                    "status": row["status"],
-                    "output": json.loads(row["output"]),
-                }
-                for row in rows
-                if row["id"] not in seen
-            ]
+__all__ = ["BackgroundToolMiddleware", "BackgroundToolRunner", "SQLiteBackgroundToolBackend"]
 
 
 class _BackgroundState(AgentState[Any]):
@@ -178,7 +57,7 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
 
     state_schema = _BackgroundState
 
-    def __init__(self, backend: SQLiteBackgroundToolBackend, *, tools: Sequence[BaseTool]) -> None:
+    def __init__(self, backend: BackgroundToolBackend, *, tools: Sequence[BaseTool]) -> None:
         """Register allowed, independently executable structured tools."""
         self._backend = backend
         self._registry: dict[str, StructuredTool] = {}
@@ -250,13 +129,8 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
                 "Invalid background tool arguments", tool_call_id=call_id, status="error"
             )
         key = json.dumps([info.thread_id, source.id, call_id], ensure_ascii=False)
-        job = _Job(hashlib.sha256(key.encode()).hexdigest(), name, args_json)
-        await asyncio.to_thread(
-            self._backend._submit,  # noqa: SLF001
-            job,
-            info.thread_id,
-            call_id,
-        )
+        job = BackgroundToolJob(hashlib.sha256(key.encode()).hexdigest(), name, args_json)
+        await self._backend.submit(job, info.thread_id, call_id)
         return ToolMessage(
             json.dumps({"status": "accepted", "job_id": job.id}),
             tool_call_id=call_id,
@@ -288,13 +162,9 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
             "background_tool_results_seen": sorted(seen | {e["job_id"] for e in completed}),
         }
 
-    async def completed(self, thread_id: str, seen: set[str]) -> list[dict[str, Any]]:
+    async def completed(self, thread_id: str, seen: set[str]) -> list[BackgroundToolResult]:
         """Read terminal results not yet persisted in the thread's checkpoint."""
-        return await asyncio.to_thread(
-            self._backend._completed,  # noqa: SLF001
-            thread_id,
-            seen,
-        )
+        return await self._backend.completed(thread_id, seen)
 
     async def run_one(self) -> bool:
         """Claim and run one queued tool using normal tool argument validation.
@@ -302,29 +172,16 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         Returns:
             Whether a job was claimed, including jobs that completed with an error.
         """
-        job = await asyncio.to_thread(
-            self._backend._claim,  # noqa: SLF001
-            tuple(self._registry),
-        )
+        job = await self._backend.claim(tuple(self._registry))
         if not job:
             return False
         try:
             result = await self._registry[job.name].ainvoke(json.loads(job.args_json))
             payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
         except Exception as exc:
-            await asyncio.to_thread(
-                self._backend._finish,  # noqa: SLF001
-                job.id,
-                "failed",
-                json.dumps({"error": type(exc).__name__}),
-            )
+            await self._backend.finish(job.id, "failed", json.dumps({"error": type(exc).__name__}))
         else:
-            await asyncio.to_thread(
-                self._backend._finish,  # noqa: SLF001
-                job.id,
-                "succeeded",
-                payload,
-            )
+            await self._backend.finish(job.id, "succeeded", payload)
         return True
 
 

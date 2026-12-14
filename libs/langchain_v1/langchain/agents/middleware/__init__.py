@@ -4,10 +4,17 @@ from langgraph.runtime import Runtime
 
 from langchain.agents.middleware._trace_policy import configure_trace_policy
 from langchain.agents.middleware.auto_mode import AutoModeMiddleware
+from langchain.agents.middleware.background_tool_backends import (
+    BackgroundToolBackend,
+    BackgroundToolJob,
+    BackgroundToolResult,
+    PostgresBackgroundToolBackend,
+    RedisBackgroundToolBackend,
+    SQLiteBackgroundToolBackend,
+)
 from langchain.agents.middleware.background_tools import (
     BackgroundToolMiddleware,
     BackgroundToolRunner,
-    SQLiteBackgroundToolBackend,
 )
 from langchain.agents.middleware.context_editing import ClearToolUsesEdit, ContextEditingMiddleware
 from langchain.agents.middleware.file_search import FilesystemFileSearchMiddleware
@@ -68,7 +75,10 @@ __all__ = [
     "AgentState",
     "AutoModeMiddleware",
     "BM25ToolRetriever",
+    "BackgroundToolBackend",
+    "BackgroundToolJob",
     "BackgroundToolMiddleware",
+    "BackgroundToolResult",
     "BackgroundToolRunner",
     "ClearToolUsesEdit",
     "CodexSandboxExecutionPolicy",
@@ -96,8 +106,10 @@ __all__ = [
     "PIIDetectionError",
     "PIIMatch",
     "PIIMiddleware",
+    "PostgresBackgroundToolBackend",
     "ProviderToolSearchMiddleware",
     "RedactionRule",
+    "RedisBackgroundToolBackend",
     "Runtime",
     "SQLiteBackgroundToolBackend",
     "ShellToolMiddleware",
