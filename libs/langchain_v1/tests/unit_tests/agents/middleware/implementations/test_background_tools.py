@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -251,3 +253,32 @@ async def test_completed_run_can_be_serialized_for_common_protocols(
         else:
             assert sum(message["role"] == "tool" for message in payload["messages"]) == 1
     assert "completed draft" in json.dumps(payload)
+
+
+async def test_sqlite_upgrades_existing_task_file(tmp_path: Path) -> None:
+    path = tmp_path / "previous-version.sqlite3"
+    await asyncio.to_thread(_create_previous_sqlite_file, path)
+    backend = SQLiteBackgroundToolBackend(path)
+    job = await backend.claim(("old-tool",))
+    assert job is not None
+    assert job.id == "old-job"
+    snapshot = await backend.status("owner", job.id)
+    assert snapshot is not None
+    assert snapshot["progress"] is None
+    assert await backend.report_progress(job.id, '{"stage":"resumed"}')
+    assert await backend.finish(job.id, "succeeded", "null")
+
+
+def _create_previous_sqlite_file(path: Path) -> None:
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            """CREATE TABLE background_jobs (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, call_id TEXT NOT NULL,
+                name TEXT NOT NULL, args TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued', output TEXT
+            )"""
+        )
+        db.execute(
+            "INSERT INTO background_jobs (id, thread_id, call_id, name, args) "
+            "VALUES ('old-job', 'owner', 'old-call', 'old-tool', '{}')"
+        )

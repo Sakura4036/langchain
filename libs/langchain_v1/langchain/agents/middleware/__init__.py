@@ -6,15 +6,20 @@ from langchain.agents.middleware._trace_policy import configure_trace_policy
 from langchain.agents.middleware.auto_mode import AutoModeMiddleware
 from langchain.agents.middleware.background_tool_backends import (
     BackgroundToolBackend,
+    BackgroundToolControlBackend,
     BackgroundToolJob,
     BackgroundToolResult,
+    BackgroundToolSnapshot,
     PostgresBackgroundToolBackend,
     RedisBackgroundToolBackend,
     SQLiteBackgroundToolBackend,
 )
 from langchain.agents.middleware.background_tools import (
+    BackgroundToolCancelledError,
+    BackgroundToolContext,
     BackgroundToolMiddleware,
     BackgroundToolRunner,
+    get_background_tool_context,
 )
 from langchain.agents.middleware.context_editing import ClearToolUsesEdit, ContextEditingMiddleware
 from langchain.agents.middleware.file_search import FilesystemFileSearchMiddleware
@@ -76,10 +81,14 @@ __all__ = [
     "AutoModeMiddleware",
     "BM25ToolRetriever",
     "BackgroundToolBackend",
+    "BackgroundToolCancelledError",
+    "BackgroundToolContext",
+    "BackgroundToolControlBackend",
     "BackgroundToolJob",
     "BackgroundToolMiddleware",
     "BackgroundToolResult",
     "BackgroundToolRunner",
+    "BackgroundToolSnapshot",
     "ClearToolUsesEdit",
     "CodexSandboxExecutionPolicy",
     "ContextEditingMiddleware",
@@ -128,6 +137,7 @@ __all__ = [
     "before_model",
     "configure_trace_policy",
     "dynamic_prompt",
+    "get_background_tool_context",
     "hook_config",
     "omit_payload",
     "wrap_model_call",

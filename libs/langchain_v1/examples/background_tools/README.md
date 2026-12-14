@@ -56,6 +56,58 @@ runner = BackgroundToolRunner(agent, middleware, thread_id="unique-thread-id")
   separate application-data event in the same session, not another response
   to the same provider tool-call ID. There are no native async protocol flags.
 
+## Check status, report progress, or stop a job
+
+Use the `job_id` from the acceptance receipt. On the host,
+`await runner.job_status(job_id)` and `await runner.cancel_job(job_id)` are
+scoped to the runner's thread and do not wait on its turn lock. The agent can
+use `background_tool_status(job_id)`. If the agent should also be able to
+request cancellation, use `allow_agent_cancel=True` on the middleware. Apply a
+human approval rule to `cancel_background_tool` if that operation requires it.
+A custom backend that supplies only the original four operations does not
+automatically expose these tools; it can implement `BackgroundToolControlBackend`.
+
+Queued jobs can be cancelled atomically before a worker takes them. A running
+job changes to `cancel_requested` first. It only changes to `cancelled` when
+the worker confirms that it stopped. If a tool cannot stop and actually
+finishes, the real result wins. Cancellation never rolls back external effects.
+Check cancellation periodically in long-lived async tools, and run cleanup
+when the check raises. For a subprocess or an external job, request and
+confirm a stop on that resource before using the cooperative stop.
+Do not treat a cancellation request as proof that the tool stopped.
+
+```python
+from langchain.agents.middleware import get_background_tool_context
+from langchain_core.tools import tool
+
+
+@tool
+async def summarize(chapters: list[str]) -> list[str]:
+    """Collect a short preview of each chapter."""
+    context = get_background_tool_context()
+    previews = []
+    for index, chapter in enumerate(chapters, start=1):
+        if context is not None:
+            await context.raise_if_cancelled()
+        previews.append(chapter[:80])
+        if context is not None:
+            await context.report_progress({
+                "stage": "summarizing",
+                "completed": index,
+                "total": len(chapters),
+                "partial_result": previews[-1],
+            })
+    return previews
+```
+
+The status response contains the job state, most recent progress snapshot
+and separate terminal output. Progress is optional, limited to 16 KiB of JSON,
+and only updated while running; it is not a stream of logs or a checkpoint
+that restarts the tool at a line of code. For large outputs store an artifact
+reference instead. Progress is read on demand, not appended to the dialogue
+for every update. Use the application to authorize direct runner calls; a
+job ID is not an authorization token.
+
 ## Scope and recovery
 
 Run one runner per thread under one host and route all turns through it;
@@ -80,7 +132,8 @@ protocol support is out of scope for this patch.
 
 The `BackgroundToolBackend` protocol has four async methods: `submit`,
 `claim`, `finish`, and `completed`. The middleware and runner do not branch by
-backend type. The built-in adapters use synchronous clients in a thread, so
+backend type. Upgrade all workers serving a queue together before enabling
+cancellation; older workers do not understand pending cancellation states. The built-in adapters use synchronous clients in a thread, so
 you do not need to add a driver when using SQLite.
 
 - **SQLite:** use the configuration above with a local persistent file.

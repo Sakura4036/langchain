@@ -5,17 +5,21 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.prebuilt import ToolRuntime  # noqa: TC002 - required by tool schema reflection
 from pydantic import BaseModel, ValidationError
 from typing_extensions import override
 
 from langchain.agents.middleware.background_tool_backends import (
     BackgroundToolBackend,
+    BackgroundToolControlBackend,
     BackgroundToolJob,
     BackgroundToolResult,
+    BackgroundToolSnapshot,
     SQLiteBackgroundToolBackend,
 )
 from langchain.agents.middleware.types import (
@@ -33,7 +37,56 @@ if TYPE_CHECKING:
     from langgraph.types import Command
 
 
-__all__ = ["BackgroundToolMiddleware", "BackgroundToolRunner", "SQLiteBackgroundToolBackend"]
+__all__ = [
+    "BackgroundToolCancelledError",
+    "BackgroundToolContext",
+    "BackgroundToolMiddleware",
+    "BackgroundToolRunner",
+    "SQLiteBackgroundToolBackend",
+    "get_background_tool_context",
+]
+
+
+class BackgroundToolCancelledError(Exception):
+    """A background tool observed a cancellation request and stopped."""
+
+
+class BackgroundToolContext:
+    """Worker-side access to bounded progress and cooperative cancellation."""
+
+    def __init__(self, job_id: str, backend: BackgroundToolControlBackend) -> None:
+        """Bind operations to the job this worker claimed."""
+        self.job_id = job_id
+        self._backend = backend
+
+    async def report_progress(self, progress: Any) -> bool:
+        """Persist the latest JSON snapshot, at most 16 KiB of UTF-8.
+
+        Args:
+            progress: Application-defined JSON, such as a stage and partial result.
+
+        Returns:
+            Whether the snapshot was stored for a still-running job.
+        """
+        return await self._backend.report_progress(
+            self.job_id, json.dumps(progress, ensure_ascii=False, allow_nan=False)
+        )
+
+    async def raise_if_cancelled(self) -> None:
+        """Stop at a cooperative boundary if cancellation has been requested."""
+        if await self._backend.cancellation_requested(self.job_id):
+            msg = "Background tool cancellation requested"
+            raise BackgroundToolCancelledError(msg)
+
+
+_current_background_tool: ContextVar[BackgroundToolContext | None] = ContextVar(
+    "current_background_tool", default=None
+)
+
+
+def get_background_tool_context() -> BackgroundToolContext | None:
+    """Return this worker job's controls, or None outside a supported job."""
+    return _current_background_tool.get()
 
 
 class _BackgroundState(AgentState[Any]):
@@ -53,13 +106,25 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
     Args:
         backend: Shared durable job and result backend.
         tools: Explicitly allowed tools whose arguments and outputs are JSON data.
+        allow_agent_cancel: Expose cancellation to the agent if the backend supports it.
+            Keep disabled if cancellation must be performed by the user-facing application.
     """
 
     state_schema = _BackgroundState
 
-    def __init__(self, backend: BackgroundToolBackend, *, tools: Sequence[BaseTool]) -> None:
+    def __init__(
+        self,
+        backend: BackgroundToolBackend,
+        *,
+        tools: Sequence[BaseTool],
+        allow_agent_cancel: bool = False,
+    ) -> None:
         """Register allowed, independently executable structured tools."""
         self._backend = backend
+        self._controls = backend if isinstance(backend, BackgroundToolControlBackend) else None
+        if allow_agent_cancel and self._controls is None:
+            msg = "Agent cancellation requires a BackgroundToolControlBackend"
+            raise ValueError(msg)
         self._registry: dict[str, StructuredTool] = {}
         self._schemas: dict[str, type[BaseModel]] = {}
         aliases: dict[str, StructuredTool] = {}
@@ -97,6 +162,25 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
             )
         self._aliases = aliases
         self.tools = list(aliases.values())
+        if self._controls is not None:
+            self.tools.append(
+                StructuredTool.from_function(
+                    coroutine=self._status_tool,
+                    name="background_tool_status",
+                    description="Check a background job in the current thread by ID.",
+                )
+            )
+            if allow_agent_cancel:
+                self.tools.append(
+                    StructuredTool.from_function(
+                        coroutine=self._cancel_tool,
+                        name="cancel_background_tool",
+                        description=(
+                            "When asked to stop a job, request its cancellation by ID. "
+                            "A running job may still be stopping."
+                        ),
+                    )
+                )
 
     @override
     async def awrap_tool_call(
@@ -175,14 +259,59 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         job = await self._backend.claim(tuple(self._registry))
         if not job:
             return False
+        context = BackgroundToolContext(job.id, self._controls) if self._controls else None
+        token = _current_background_tool.set(context)
         try:
+            if context is not None:
+                await context.raise_if_cancelled()
             result = await self._registry[job.name].ainvoke(json.loads(job.args_json))
             payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        except BackgroundToolCancelledError:
+            if context is None or not await self._backend.finish(
+                job.id, "cancelled", '{"reason":"worker_confirmed"}'
+            ):
+                await self._backend.finish(job.id, "failed", '{"error":"unconfirmed_cancellation"}')
         except Exception as exc:
             await self._backend.finish(job.id, "failed", json.dumps({"error": type(exc).__name__}))
         else:
             await self._backend.finish(job.id, "succeeded", payload)
+        finally:
+            _current_background_tool.reset(token)
         return True
+
+    async def job_status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
+        """Look up a job scoped to a trusted, authenticated thread identifier."""
+        if self._controls is None:
+            msg = "The configured backend does not support job status"
+            raise NotImplementedError(msg)
+        return await self._controls.status(thread_id, job_id)
+
+    async def cancel_job(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
+        """Cancel or request cancellation for a job in the authenticated thread."""
+        if self._controls is None:
+            msg = "The configured backend does not support job cancellation"
+            raise NotImplementedError(msg)
+        return await self._controls.cancel(thread_id, job_id)
+
+    @staticmethod
+    def _current_thread(runtime: ToolRuntime[Any, Any]) -> str:
+        info = runtime.execution_info
+        if not info or not info.thread_id:
+            msg = "Background tool controls require a checkpointed thread"
+            raise ValueError(msg)
+        return info.thread_id
+
+    async def _status_tool(self, job_id: str, runtime: ToolRuntime[Any, Any]) -> str:
+        result = await self.job_status(self._current_thread(runtime), job_id)
+        return json.dumps(
+            result if result is not None else {"status": "not_found"}, ensure_ascii=False
+        )
+
+    async def _cancel_tool(self, job_id: str, runtime: ToolRuntime[Any, Any]) -> str:
+        result = await self.cancel_job(self._current_thread(runtime), job_id)
+        return json.dumps(
+            result if result is not None else {"status": "not_found"}, ensure_ascii=False
+        )
 
 
 def _invalid_alias_execution(**_: Any) -> Any:
@@ -233,6 +362,14 @@ class BackgroundToolRunner:
         return await self._agent.ainvoke(
             value, {"configurable": {"thread_id": self._thread_id}}, durability="sync"
         )
+
+    async def job_status(self, job_id: str) -> BackgroundToolSnapshot | None:
+        """Return current job state without acquiring the runner's turn lock."""
+        return await self._middleware.job_status(self._thread_id, job_id)
+
+    async def cancel_job(self, job_id: str) -> BackgroundToolSnapshot | None:
+        """Cancel or request cancellation without stopping the entire agent turn."""
+        return await self._middleware.cancel_job(self._thread_id, job_id)
 
     async def deliver_ready(self) -> dict[str, Any] | None:
         """Continue an idle thread if previously unseen results are available.
