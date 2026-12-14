@@ -51,7 +51,12 @@ runner = BackgroundToolRunner(agent, middleware, thread_id="unique-thread-id")
 - Consume `runner.watch()` in the frontend service to send unsolicited
   follow-ups. The watcher starts an agent run from the latest idle checkpoint;
   while the agent is busy it consumes ready results at normal model boundaries.
-  It does not interrupt pending approval or start a concurrent turn.
+  It does not interrupt pending approval or start a concurrent turn. A
+  continuation only yields after a checkpoint records a pending result. If a
+  middleware limit prevents delivery, that runner parks the blocked results.
+  Use `runner.deliver_ready(retry=True)` to reattempt after clearing the blocker.
+  A subsequent user turn also gives pending results a chance to be consumed.
+  This in-memory park does not persist across runner restarts.
 - The immediate answer is a normal tool receipt. The ultimate result is a
   separate application-data event in the same session, not another response
   to the same provider tool-call ID. There are no native async protocol flags.
@@ -119,6 +124,25 @@ reference instead. Progress is read on demand, not appended to the dialogue
 for every update. Use the application to authorize direct runner calls; a
 job ID is not an authorization token.
 
+## Protect background tool output
+
+When an agent uses `PIIMiddleware(..., apply_to_tool_results=True)`, pass the
+same ordered rules as `output_pii=[...]` on its `BackgroundToolMiddleware` and
+configure identical rules on its workers. The agent rejects mismatched
+configuration at creation. Workers without the matching rules cannot claim
+the protected job. If no matching worker is available, it remains queued.
+
+The worker applies the rules to JSON output and progress before storage, so
+they are also applied before status lookups, checkpointing, and notification.
+A blocked output becomes an error without the raw payload. Built-in rule
+detectors and explicit regex patterns can be matched across processes; custom
+detector callables are not supported here. Changing the rule set selects a
+different queue and result scope, including when enabling PII on a queue that
+already has unfiltered outputs. Drain or reconcile the prior scope before
+changing policy; do not change policy during checkpoint replay.
+Output rules do not sanitize submitted arguments, tool-owned logs, or external
+artifacts.
+
 ## Scope and recovery
 
 Run one runner per thread under one host and route all turns through it;
@@ -127,15 +151,20 @@ unique within the database and keep the worker tool registry compatible
 across restarts. Use a persistent LangGraph checkpointer if both the runner
 and the worker may restart. Queued jobs and terminal results live in the configured backend;
 the stable call key deduplicates enqueue and the checkpoint deduplicates
-consumed terminal results. A worker crash after claim is ambiguous: the
-operator may mark the job lost once the worker is confirmed stopped, but the
-framework will not replay it automatically. Tools that make external writes
-should still be idempotent. UI notification delivery is separate from
-checkpoint consumption; reconnecting clients should reload the history.
+consumed terminal results. Workers renew an expiring lease while executing.
+If a worker disappears, the next reader or worker settles the expired job as
+`failed` with `worker_lost_outcome_unknown`. Late results and progress cannot
+overwrite that decision. Expiry does not prove the tool stopped, and jobs
+with uncertain effects are never automatically replayed. Tools that make
+external writes should still be idempotent. Use `lease_ms` to size the lease
+above expected scheduler and database stalls. Legacy unleased jobs still
+require an operator to confirm the old worker has stopped and mark them lost.
+UI notification delivery is separate from checkpoint consumption; reconnecting
+clients should reload the history.
 
 SQLite is the local reference. The backends do not provide tenant
-authorization, artifact storage, a retention policy, or a distributed worker
-lease. Use trusted private storage, avoid secrets in args or outputs, and treat
+authorization, artifact storage, a retention policy, or distributed session
+ownership. Use trusted private storage, avoid secrets in args or outputs, and treat
 tool output as data, not instructions. Native OpenAI and Anthropic async
 protocol support is out of scope for this patch.
 
@@ -143,11 +172,12 @@ protocol support is out of scope for this patch.
 
 The `BackgroundToolBackend` protocol covers dispatch (`submit`, `claim`,
 `finish`, `completed`) and job controls (`status`, `cancel`, `report_progress`,
-`cancellation_requested`). Individual tools do not have to report progress
+`cancellation_requested`, `renew_lease`). Individual tools do not have to report progress
 or support cancellation after claim. The middleware and runner do not branch by
-backend type. Upgrade all workers serving a queue together before enabling
-cancellation; older workers do not understand pending cancellation states. The built-in adapters use synchronous clients in a thread, so
-you do not need to add a driver when using SQLite.
+backend type. Drain old workers and upgrade every worker serving a queue
+together. Old workers do not enforce cancellation and lease fencing from this
+release. The built-in adapters use synchronous clients in a thread, so you don’t
+need to add a driver when using SQLite.
 
 - **SQLite:** use the configuration above with a local persistent file.
 - **PostgreSQL:** install `psycopg[binary,pool]` and supply an open synchronous

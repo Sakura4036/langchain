@@ -47,6 +47,7 @@ from langchain.agents.middleware._trace_policy import (
     _resolve,
     _resolved_transform,
 )
+from langchain.agents.middleware.background_tools import BackgroundToolMiddleware
 from langchain.agents.middleware.internal_call_transformer import InternalCallTransformer
 from langchain.agents.middleware.types import (
     AgentMiddleware,
@@ -1178,6 +1179,9 @@ def create_agent(
         default_tools = list(built_in_tools)
 
     # validate middleware
+    for layer in middleware:
+        if isinstance(layer, BackgroundToolMiddleware):
+            layer._verify_output_pii(middleware)  # noqa: SLF001 - framework composition check
     if len({m.name for m in middleware}) != len(middleware):
         msg = "Please remove duplicate middleware instances."
         raise AssertionError(msg)

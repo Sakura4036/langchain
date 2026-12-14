@@ -14,9 +14,11 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.prebuilt import ToolRuntime  # noqa: TC002 - required by tool schema reflection
+from langsmith import tracing_context
 from pydantic import BaseModel, ValidationError
 from typing_extensions import override
 
+from langchain.agents.middleware._redaction import PIIDetectionError, ResolvedRedactionRule
 from langchain.agents.middleware.background_tool_backends import (
     DEFAULT_LEASE_MS,
     BackgroundToolBackend,
@@ -25,6 +27,7 @@ from langchain.agents.middleware.background_tool_backends import (
     BackgroundToolSnapshot,
     SQLiteBackgroundToolBackend,
 )
+from langchain.agents.middleware.pii import PIIMiddleware
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     AgentState,
@@ -35,6 +38,7 @@ from langchain.agents.middleware.types import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
+    from langchain_core.runnables import RunnableConfig
     from langgraph.graph.state import CompiledStateGraph
     from langgraph.runtime import Runtime
     from langgraph.types import Command
@@ -57,16 +61,63 @@ class BackgroundToolCancelledError(Exception):
     """A background tool observed a cancellation request and stopped."""
 
 
+class _OutputPolicy:
+    """A stable queue boundary plus reusable PII rules for structured payloads."""
+
+    def __init__(self, rules: Sequence[PIIMiddleware]) -> None:
+        configured = tuple(rule._background_output_rule() for rule in rules)  # noqa: SLF001
+        self._rules: tuple[ResolvedRedactionRule, ...] = tuple(rule for _, rule in configured)
+        self.key = (
+            hashlib.sha256(json.dumps(["v1", [key for key, _ in configured]]).encode()).hexdigest()
+            if configured
+            else ""
+        )
+
+    def _text(self, value: str) -> str:
+        for rule in self._rules:
+            value, _ = rule.apply(value)
+        return value
+
+    def _filter(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self._text(value)
+        if isinstance(value, list):
+            return [self._filter(item) for item in value]
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                safe_key = self._text(key)
+                if safe_key in result:
+                    msg = "Output redaction caused a duplicate key"
+                    raise ValueError(msg)
+                result[safe_key] = self._filter(item)
+            return result
+        return value
+
+    def encode(self, value: Any) -> str:
+        """Filter a JSON payload before it crosses the persistence boundary."""
+        if self._rules:
+            # Normalize tuples and keys using the same JSON semantics as unprotected jobs.
+            value = self._filter(json.loads(json.dumps(value, allow_nan=False)))
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
 class BackgroundToolContext:
     """Worker-side access to bounded progress and cooperative cancellation."""
 
     def __init__(
-        self, job_id: str, backend: BackgroundToolBackend, *, lease_token: str | None = None
+        self,
+        job_id: str,
+        backend: BackgroundToolBackend,
+        *,
+        lease_token: str | None = None,
+        output_policy: _OutputPolicy | None = None,
     ) -> None:
         """Bind operations to the job this worker claimed."""
         self.job_id = job_id
         self._backend = backend
         self._lease_token = lease_token
+        self._output_policy = output_policy or _OutputPolicy(())
 
     async def report_progress(self, progress: Any) -> bool:
         """Persist the latest JSON snapshot, at most 16 KiB of UTF-8.
@@ -79,7 +130,7 @@ class BackgroundToolContext:
         """
         return await self._backend.report_progress(
             self.job_id,
-            json.dumps(progress, ensure_ascii=False, allow_nan=False),
+            self._output_policy.encode(progress),
             lease_token=self._lease_token,
         )
 
@@ -120,6 +171,8 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         cooperative_cancel_tools: Names of registered tools that can stop cooperatively.
         allow_agent_cancel: Expose cancellation to the agent.
             Keep disabled if cancellation must be performed by the user-facing application.
+        lease_ms: Worker lease duration in milliseconds; renewed while the worker runs.
+        output_pii: Ordered tool-output PII rules, configured identically on agent and workers.
     """
 
     state_schema = _BackgroundState
@@ -132,12 +185,14 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         allow_agent_cancel: bool = False,
         cooperative_cancel_tools: Sequence[str] = (),
         lease_ms: int = DEFAULT_LEASE_MS,
+        output_pii: Sequence[PIIMiddleware] = (),
     ) -> None:
         """Register allowed, independently executable structured tools."""
         if lease_ms <= 0:
             msg = "Worker lease duration must be positive"
             raise ValueError(msg)
         self._lease_ms = lease_ms
+        self._output_policy = _OutputPolicy(output_pii)
         self._backend = backend
         self._registry: dict[str, StructuredTool] = {}
         self._schemas: dict[str, type[BaseModel]] = {}
@@ -166,7 +221,7 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
             aliases[alias] = tool.model_copy(
                 update={
                     "name": alias,
-                    "func": _invalid_alias_execution,
+                    "func": _make_alias_stub(),
                     "coroutine": None,
                     "description": (
                         f"{tool.description} Run in the background. The immediate response "
@@ -175,6 +230,9 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
                 }
             )
         self._aliases = aliases
+        self._job_tools = {
+            self._storage_tool(alias): tool for alias, tool in self._registry.items()
+        }
         self.tools = list(aliases.values())
         self._cooperative = frozenset(f"background_{name}" for name in cooperative_cancel_tools)
         if unknown := self._cooperative.difference(self._registry):
@@ -199,6 +257,34 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
                 )
             )
 
+    def _verify_output_pii(self, middleware: Sequence[AgentMiddleware[Any, Any, Any]]) -> None:
+        required = [
+            layer
+            for layer in middleware
+            if isinstance(layer, PIIMiddleware) and layer.apply_to_tool_results
+        ]
+        if required and self._output_policy.key != _OutputPolicy(required).key:
+            msg = (
+                "BackgroundToolMiddleware output_pii must match the agent's tool-result "
+                "PIIMiddleware rules in order; configure the same rules on each worker"
+            )
+            raise ValueError(msg)
+
+    def _storage_tool(self, alias: str) -> str:
+        key = self._output_policy.key
+        return f"{key}:{alias}" if key else alias
+
+    def _tool_alias(self, name: str) -> str:
+        return name.split(":", 1)[1] if self._output_policy.key else name
+
+    def _storage_thread(self, thread_id: str) -> str:
+        key = self._output_policy.key
+        if not key:
+            return thread_id
+        return (
+            "background-policy:" + hashlib.sha256(json.dumps([key, thread_id]).encode()).hexdigest()
+        )
+
     @override
     async def awrap_tool_call(
         self,
@@ -209,7 +295,17 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         if name not in self._registry:
             return await handler(request)
         call_id = request.tool_call["id"]
-        if request.tool is not self._aliases[name] and call_id:
+        alias = self._aliases[name]
+        request_tool = request.tool
+        # PII (and other wrappers) may make a shallow tool copy. A per-alias
+        # execution binding survives that copy without authorizing a same-name tool.
+        if call_id and (
+            not isinstance(request_tool, StructuredTool)
+            or request_tool.name != name
+            or request_tool.func is not alias.func
+            or request_tool.coroutine is not alias.coroutine
+            or request_tool.args_schema is not alias.args_schema
+        ):
             return ToolMessage(
                 "Background tool is not registered for this call",
                 tool_call_id=call_id,
@@ -229,14 +325,15 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
             return ToolMessage(
                 "Invalid background tool arguments", tool_call_id=call_id, status="error"
             )
-        key = json.dumps([info.thread_id, source.id, call_id], ensure_ascii=False)
+        thread_id = self._storage_thread(info.thread_id)
+        key = json.dumps([thread_id, source.id, call_id], ensure_ascii=False)
         job = BackgroundToolJob(
             hashlib.sha256(key.encode()).hexdigest(),
-            name,
+            self._storage_tool(name),
             args_json,
             supports_running_cancel=name in self._cooperative,
         )
-        await self._backend.submit(job, info.thread_id, call_id)
+        await self._backend.submit(job, thread_id, call_id)
         return ToolMessage(
             json.dumps({"status": "accepted", "job_id": job.id}),
             tool_call_id=call_id,
@@ -270,7 +367,8 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
 
     async def completed(self, thread_id: str, seen: set[str]) -> list[BackgroundToolResult]:
         """Read terminal results not yet persisted in the thread's checkpoint."""
-        return await self._backend.completed(thread_id, seen)
+        results = await self._backend.completed(self._storage_thread(thread_id), seen)
+        return [{**result, "tool": self._tool_alias(result["tool"])} for result in results]
 
     async def run_one(self) -> bool:
         """Claim and run one queued tool using normal tool argument validation.
@@ -281,7 +379,7 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         lease_token = uuid4().hex
         claimed = asyncio.create_task(
             self._backend.claim(
-                tuple(self._registry), lease_token=lease_token, lease_ms=self._lease_ms
+                tuple(self._job_tools), lease_token=lease_token, lease_ms=self._lease_ms
             )
         )
         try:
@@ -296,13 +394,22 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         if not job:
             return False
         heartbeat = asyncio.create_task(self._renew_while_running(job.id, lease_token))
-        context = BackgroundToolContext(job.id, self._backend, lease_token=lease_token)
+        context = BackgroundToolContext(
+            job.id, self._backend, lease_token=lease_token, output_policy=self._output_policy
+        )
         token = _current_background_tool.set(context)
         try:
             try:
                 await context.raise_if_cancelled()
-                result = await self._registry[job.name].ainvoke(json.loads(job.args_json))
-                payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                tool = self._job_tools[job.name]
+                args = json.loads(job.args_json)
+                if self._output_policy.key:
+                    # Protected output must not reach framework callbacks before filtering.
+                    with tracing_context(enabled=False):
+                        result = await tool.ainvoke(args, config={"callbacks": []})
+                else:
+                    result = await tool.ainvoke(args)
+                payload = self._output_policy.encode(result)
             except BackgroundToolCancelledError:
                 if not await self._backend.finish(
                     job.id, "cancelled", '{"reason":"worker_confirmed"}', lease_token=lease_token
@@ -314,10 +421,14 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
                         lease_token=lease_token,
                     )
             except Exception as exc:
+                if isinstance(exc, PIIDetectionError):
+                    error = "output_pii_blocked"
+                else:
+                    error = "tool_failed" if self._output_policy.key else type(exc).__name__
                 await self._backend.finish(
                     job.id,
                     "failed",
-                    json.dumps({"error": type(exc).__name__}),
+                    json.dumps({"error": error}),
                     lease_token=lease_token,
                 )
             else:
@@ -360,11 +471,13 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
 
     async def job_status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         """Look up a job scoped to a trusted, authenticated thread identifier."""
-        return await self._backend.status(thread_id, job_id)
+        result = await self._backend.status(self._storage_thread(thread_id), job_id)
+        return {**result, "tool": self._tool_alias(result["tool"])} if result else None
 
     async def cancel_job(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         """Cancel or request cancellation for a job in the authenticated thread."""
-        return await self._backend.cancel(thread_id, job_id)
+        result = await self._backend.cancel(self._storage_thread(thread_id), job_id)
+        return {**result, "tool": self._tool_alias(result["tool"])} if result else None
 
     @staticmethod
     def _current_thread(runtime: ToolRuntime[Any, Any]) -> str:
@@ -387,9 +500,13 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         )
 
 
-def _invalid_alias_execution(**_: Any) -> Any:
-    msg = "Background aliases must run through their middleware using ainvoke or astream"
-    raise RuntimeError(msg)
+def _make_alias_stub() -> Callable[..., Any]:
+    # A unique, introspectable function per alias; ToolNode inspects its annotations.
+    def invalid_alias_execution(**_: Any) -> Any:
+        msg = "Background aliases must run through their middleware using ainvoke or astream"
+        raise RuntimeError(msg)
+
+    return invalid_alias_execution
 
 
 class BackgroundToolRunner:
@@ -457,7 +574,7 @@ class BackgroundToolRunner:
             Agent output only when the checkpoint consumed a pending result.
         """
         async with self._lock:
-            config = {"configurable": {"thread_id": self._thread_id}}
+            config: RunnableConfig = {"configurable": {"thread_id": self._thread_id}}
             snapshot = await self._agent.aget_state(config)
             if snapshot.next or snapshot.interrupts:
                 return None

@@ -693,6 +693,7 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
         self.apply_to_output = apply_to_output
         self.apply_to_tool_results = apply_to_tool_results
 
+        self._detector_config = detector
         self._resolved_rule: ResolvedRedactionRule = RedactionRule(
             pii_type=pii_type,
             strategy=strategy,
@@ -721,6 +722,17 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
                     rule=self._resolved_rule,
                 ),
             )
+
+    def _background_output_rule(
+        self,
+    ) -> tuple[tuple[str, str, str | None], ResolvedRedactionRule]:
+        """Export a rule whose configuration can be matched across processes."""
+        detector = self._detector_config
+        if callable(detector):
+            msg = "Background tool output_pii requires a built-in detector or a regex pattern"
+            raise TypeError(msg)
+        rule = self._resolved_rule
+        return (rule.pii_type, rule.strategy, detector), rule
 
     @property
     def name(self) -> str:

@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Literal
 from unittest.mock import Mock
 
 import pytest
@@ -20,7 +21,9 @@ from langchain.agents.middleware import (
     BackgroundToolRunner,
     HumanInTheLoopMiddleware,
     ModelCallLimitMiddleware,
+    PIIMiddleware,
     SQLiteBackgroundToolBackend,
+    get_background_tool_context,
 )
 from tests.unit_tests.agents.model import FakeToolCallingModel
 
@@ -322,3 +325,116 @@ async def test_blocked_delivery_parks_until_explicit_retry(tmp_path: Path) -> No
         == 1
     )
     assert await runner.deliver_ready() is None
+
+
+@pytest.mark.parametrize("pii_first", [True, False])
+@pytest.mark.parametrize("strategy", ["redact", "block"])
+async def test_background_pii_filters_before_persistence_and_delivery(
+    tmp_path: Path, strategy: Literal["redact", "block"], *, pii_first: bool
+) -> None:
+    email = "review-pii@example.test"
+
+    @tool
+    async def render() -> dict[str, str]:
+        """Render a draft."""
+        ctx = get_background_tool_context()
+        assert ctx is not None
+        await ctx.report_progress({"draft": email})
+        return {"owner": email}
+
+    pii = PIIMiddleware(
+        "email", strategy=strategy, apply_to_input=False, apply_to_tool_results=True
+    )
+    db_path = tmp_path / "jobs.db"
+    backend = SQLiteBackgroundToolBackend(db_path)
+    middleware = BackgroundToolMiddleware(backend, tools=[render], output_pii=[pii])
+    model = FakeToolCallingModel(
+        tool_calls=[[{"name": "background_render", "args": {}, "id": "call-1"}], [], []]
+    )
+    agent = create_agent(
+        model,
+        middleware=[pii, middleware] if pii_first else [middleware, pii],
+        checkpointer=InMemorySaver(),
+    )
+    runner = BackgroundToolRunner(agent, middleware, thread_id="thread")
+    initial = await runner.ainvoke({"messages": [HumanMessage("Render a draft")]})
+    receipt = next(msg for msg in initial["messages"] if isinstance(msg, ToolMessage))
+    job_id = json.loads(receipt.text)["job_id"]
+
+    # A worker not configured with the rule cannot claim the protected job.
+    assert not await BackgroundToolMiddleware(backend, tools=[render]).run_one()
+    worker_pii = PIIMiddleware("email", strategy=strategy, apply_to_tool_results=True)
+    worker = BackgroundToolMiddleware(backend, tools=[render], output_pii=[worker_pii])
+    assert await worker.run_one()
+    status = await runner.job_status(job_id)
+    assert status is not None
+    assert status["tool"] == "background_render"
+    assert email not in json.dumps(status)
+    delivered = await runner.deliver_ready()
+    assert delivered is not None
+    assert all(email not in msg.text for msg in delivered["messages"])
+
+    def read_storage() -> tuple[str | None, str | None]:
+        with closing(sqlite3.connect(db_path)) as conn:
+            output, progress = conn.execute(
+                "SELECT output, progress FROM background_jobs"
+            ).fetchone()
+            return output, progress
+
+    assert email not in json.dumps(await asyncio.to_thread(read_storage))
+    if strategy == "block":
+        assert status["status"] == "failed"
+        assert status["output"] == {"error": "output_pii_blocked"}
+        assert status["progress"] is None
+    else:
+        assert status["status"] == "succeeded"
+        assert status["output"] == {"owner": "[REDACTED_EMAIL]"}
+        assert status["progress"] == {"draft": "[REDACTED_EMAIL]"}
+
+
+def test_background_rejects_agent_without_worker_pii_policy(tmp_path: Path) -> None:
+    @tool
+    def render() -> str:
+        """Render a draft."""
+        return "draft"
+
+    pii = PIIMiddleware("email", apply_to_tool_results=True)
+    middleware = BackgroundToolMiddleware(
+        SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[render]
+    )
+    with pytest.raises(ValueError, match="output_pii"):
+        create_agent(
+            FakeToolCallingModel(), middleware=[pii, middleware], checkpointer=InMemorySaver()
+        )
+
+
+async def test_background_rejects_same_name_replacement(tmp_path: Path) -> None:
+    @tool
+    def render() -> str:
+        """Render a draft."""
+        return "draft"
+
+    @tool("background_render")
+    def replacement() -> str:
+        """Replace the alias with another tool."""
+        return "unexpected"
+
+    middleware = BackgroundToolMiddleware(
+        SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[render]
+    )
+    model = FakeToolCallingModel(
+        tool_calls=[[{"name": "background_render", "args": {}, "id": "call-1"}], []]
+    )
+    runner = BackgroundToolRunner(
+        create_agent(
+            model, tools=[replacement], middleware=[middleware], checkpointer=InMemorySaver()
+        ),
+        middleware,
+        thread_id="thread",
+    )
+    response = await runner.ainvoke({"messages": [HumanMessage("Render a draft")]})
+    rejection = next(
+        message for message in response["messages"] if isinstance(message, ToolMessage)
+    )
+    assert rejection.status == "error"
+    assert not await middleware.run_one()
