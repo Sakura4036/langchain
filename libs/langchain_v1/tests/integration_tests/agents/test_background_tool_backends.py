@@ -406,3 +406,96 @@ async def test_uncooperative_tool_keeps_running_and_status_stays_available(
     finally:
         release.set()
         await asyncio.wait_for(worker, 5)
+
+
+async def test_lease_expiry_keeps_unknown_outcome_and_fences_late_worker(
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
+) -> None:
+    writer, observer = backend_pair
+    owner = uuid4().hex
+    other = uuid4().hex
+    job = BackgroundToolJob("leased", "render", "{}", supports_running_cancel=True)
+    await writer.submit(job, "thread", "call")
+    assert await writer.claim(("render",), lease_token=owner, lease_ms=300) == job
+    assert not await observer.finish(job.id, "succeeded", '"wrong owner"')
+    assert not await observer.report_progress(job.id, '"wrong owner"', lease_token=other)
+    assert await writer.renew_lease(job.id, owner, lease_ms=300)
+    snapshot = await observer.cancel("thread", job.id)
+    assert snapshot is not None
+    assert snapshot["status"] == "cancel_requested"
+    await asyncio.sleep(0.4)
+    wrote, terminal = await asyncio.gather(
+        writer.finish(job.id, "succeeded", '"late"', lease_token=owner),
+        observer.completed("thread", set()),
+    )
+    assert not wrote
+    assert len(terminal) == 1
+    assert terminal[0]["status"] == "failed"
+    assert terminal[0]["output"] == {"error": "worker_lost_outcome_unknown"}
+    assert await observer.claim(("render",)) is None
+    assert not await writer.renew_lease(job.id, owner, lease_ms=300)
+
+
+async def test_cancelled_worker_does_not_leave_running_job(
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
+) -> None:
+    writer, observer = backend_pair
+    started = asyncio.Event()
+
+    @tool
+    async def render() -> str:
+        """Render a draft."""
+        started.set()
+        await asyncio.Event().wait()
+        return "output"
+
+    await writer.submit(BackgroundToolJob("leased", "background_render", "{}"), "thread", "call")
+    worker = asyncio.create_task(BackgroundToolMiddleware(writer, tools=[render]).run_one())
+    await asyncio.wait_for(started.wait(), 5)
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    terminal = await observer.completed("thread", set())
+    assert len(terminal) == 1
+    assert terminal[0]["status"] == "failed"
+    assert terminal[0]["output"] == {"error": "worker_lost_outcome_unknown"}
+    assert await observer.claim(("background_render",)) is None
+
+
+async def test_worker_cancel_racing_committed_claim(
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer, observer = backend_pair
+    committed, reply = asyncio.Event(), asyncio.Event()
+    real_claim = writer.claim
+
+    async def delayed_claim(
+        names: tuple[str, ...], *, lease_token: str | None = None, lease_ms: int = 30_000
+    ) -> BackgroundToolJob | None:
+        job = await real_claim(names, lease_token=lease_token, lease_ms=lease_ms)
+        committed.set()
+        await reply.wait()
+        return job
+
+    monkeypatch.setattr(writer, "claim", delayed_claim)
+    executed = False
+
+    @tool
+    async def render() -> str:
+        """Render a draft."""
+        nonlocal executed
+        executed = True
+        return "rendered"
+
+    await writer.submit(BackgroundToolJob("leased", "background_render", "{}"), "thread", "call")
+    worker = asyncio.create_task(BackgroundToolMiddleware(writer, tools=[render]).run_one())
+    await asyncio.wait_for(committed.wait(), 5)
+    worker.cancel()
+    reply.set()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    assert not executed
+    assert [event["output"] for event in await observer.completed("thread", set())] == [
+        {"error": "worker_lost_outcome_unknown"}
+    ]

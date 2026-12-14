@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 TerminalStatus = Literal["succeeded", "failed", "cancelled"]
 BackgroundToolStatus = Literal["queued", "running", "cancel_requested", TerminalStatus]
 _MAX_PROGRESS_BYTES = 16_384
+DEFAULT_LEASE_MS = 30_000
+_WORKER_LOST = '{"error":"worker_lost_outcome_unknown"}'
 _CANCELLED_IN_QUEUE = '{"reason":"cancelled_before_start"}'
 
 
@@ -68,11 +70,19 @@ class BackgroundToolBackend(Protocol):
         """Insert a job once; identical replay is safe and conflicting replay fails."""
         ...
 
-    async def claim(self, names: tuple[str, ...]) -> BackgroundToolJob | None:
+    async def claim(
+        self,
+        names: tuple[str, ...],
+        *,
+        lease_token: str | None = None,
+        lease_ms: int = DEFAULT_LEASE_MS,
+    ) -> BackgroundToolJob | None:
         """Atomically claim the oldest available job for the registered names."""
         ...
 
-    async def finish(self, job_id: str, status: TerminalStatus, output: str) -> bool:
+    async def finish(
+        self, job_id: str, status: TerminalStatus, output: str, *, lease_token: str | None = None
+    ) -> bool:
         """Store JSON output only for a running job; return whether it changed."""
         ...
 
@@ -88,8 +98,14 @@ class BackgroundToolBackend(Protocol):
         """Cancel a queued job or request that a running job stop."""
         ...
 
-    async def report_progress(self, job_id: str, progress: str) -> bool:
+    async def report_progress(
+        self, job_id: str, progress: str, *, lease_token: str | None = None
+    ) -> bool:
         """Replace a running job's progress using a bounded JSON snapshot."""
+        ...
+
+    async def renew_lease(self, job_id: str, lease_token: str, *, lease_ms: int) -> bool:
+        """Extend an active worker lease without resurrecting an expired claim."""
         ...
 
     async def cancellation_requested(self, job_id: str) -> bool:
@@ -144,17 +160,28 @@ class _ThreadedBackend(ABC):
         """Persist a job before returning its acceptance receipt."""
         await asyncio.to_thread(self._submit, job, thread_id, call_id)
 
-    async def claim(self, names: tuple[str, ...]) -> BackgroundToolJob | None:
+    async def claim(
+        self,
+        names: tuple[str, ...],
+        *,
+        lease_token: str | None = None,
+        lease_ms: int = DEFAULT_LEASE_MS,
+    ) -> BackgroundToolJob | None:
         """Take ownership of one available job."""
-        return await asyncio.to_thread(self._claim, names) if names else None
+        if lease_token is not None and (not lease_token or lease_ms <= 0):
+            msg = "A worker lease requires a nonempty token and a positive duration"
+            raise ValueError(msg)
+        return await asyncio.to_thread(self._claim, names, lease_token, lease_ms) if names else None
 
-    async def finish(self, job_id: str, status: TerminalStatus, output: str) -> bool:
+    async def finish(
+        self, job_id: str, status: TerminalStatus, output: str, *, lease_token: str | None = None
+    ) -> bool:
         """Commit a terminal result for a running job."""
         if status not in ("succeeded", "failed", "cancelled"):
             msg = "Invalid terminal status"
             raise ValueError(msg)
         json.loads(output)
-        return await asyncio.to_thread(self._finish, job_id, status, output)
+        return await asyncio.to_thread(self._finish, job_id, status, output, lease_token)
 
     async def completed(self, thread_id: str, seen: set[str]) -> list[BackgroundToolResult]:
         """Read results that have not yet been committed to the thread checkpoint."""
@@ -168,20 +195,29 @@ class _ThreadedBackend(ABC):
         """Cancel queued work or request cooperative cancellation."""
         return await asyncio.to_thread(self._cancel, thread_id, job_id)
 
-    async def report_progress(self, job_id: str, progress: str) -> bool:
+    async def report_progress(
+        self, job_id: str, progress: str, *, lease_token: str | None = None
+    ) -> bool:
         """Replace the current progress snapshot while the job is running."""
         if len(progress.encode()) > _MAX_PROGRESS_BYTES:
             msg = "Background tool progress exceeds 16 KiB"
             raise ValueError(msg)
         json.loads(progress)
-        return await asyncio.to_thread(self._report_progress, job_id, progress)
+        return await asyncio.to_thread(self._report_progress, job_id, progress, lease_token)
 
     async def cancellation_requested(self, job_id: str) -> bool:
         """Check for a persisted cancellation request from the worker."""
         return await asyncio.to_thread(self._cancellation_requested, job_id)
 
+    async def renew_lease(self, job_id: str, lease_token: str, *, lease_ms: int) -> bool:
+        """Refresh an active lease using the database clock."""
+        if not lease_token or lease_ms <= 0:
+            msg = "A worker lease requires a nonempty token and a positive duration"
+            raise ValueError(msg)
+        return await asyncio.to_thread(self._renew_lease, job_id, lease_token, lease_ms)
+
     async def mark_worker_lost(self, job_id: str) -> bool:
-        """Mark a job failed after confirming that its worker has stopped.
+        """Mark a legacy, unleased job failed after confirming its worker stopped.
 
         Args:
             job_id: ID of the running job with an unknown outcome.
@@ -189,18 +225,20 @@ class _ThreadedBackend(ABC):
         Returns:
             Whether a running job was transitioned to failed.
         """
-        return await self.finish(
-            job_id, "failed", json.dumps({"error": "worker_lost_outcome_unknown"})
-        )
+        return await self.finish(job_id, "failed", _WORKER_LOST)
 
     @abstractmethod
     def _submit(self, job: BackgroundToolJob, thread_id: str, call_id: str) -> None: ...
 
     @abstractmethod
-    def _claim(self, names: tuple[str, ...]) -> BackgroundToolJob | None: ...
+    def _claim(
+        self, names: tuple[str, ...], lease_token: str | None, lease_ms: int
+    ) -> BackgroundToolJob | None: ...
 
     @abstractmethod
-    def _finish(self, job_id: str, status: TerminalStatus, output: str) -> bool: ...
+    def _finish(
+        self, job_id: str, status: TerminalStatus, output: str, lease_token: str | None
+    ) -> bool: ...
 
     @abstractmethod
     def _completed(self, thread_id: str, seen: set[str]) -> list[BackgroundToolResult]: ...
@@ -212,7 +250,10 @@ class _ThreadedBackend(ABC):
     def _cancel(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None: ...
 
     @abstractmethod
-    def _report_progress(self, job_id: str, progress: str) -> bool: ...
+    def _report_progress(self, job_id: str, progress: str, lease_token: str | None) -> bool: ...
+
+    @abstractmethod
+    def _renew_lease(self, job_id: str, lease_token: str, lease_ms: int) -> bool: ...
 
     @abstractmethod
     def _cancellation_requested(self, job_id: str) -> bool: ...
@@ -265,6 +306,15 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
                         "ALTER TABLE background_jobs ADD COLUMN supports_running_cancel "
                         "INTEGER NOT NULL DEFAULT 0"
                     )
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(background_jobs)")}
+                if "lease_token" not in columns:
+                    db.execute("ALTER TABLE background_jobs ADD COLUMN lease_token TEXT")
+                    db.execute("ALTER TABLE background_jobs ADD COLUMN lease_until REAL")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS background_jobs_lease "
+                    "ON background_jobs(lease_until) "
+                    "WHERE status IN ('running', 'cancel_requested')"
+                )
             self._schema_ready = True
 
     def _connect(self) -> sqlite3.Connection:
@@ -300,11 +350,14 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
                 msg = "Replayed background tool call has different arguments"
                 raise ValueError(msg)
 
-    def _claim(self, names: tuple[str, ...]) -> BackgroundToolJob | None:
+    def _claim(
+        self, names: tuple[str, ...], lease_token: str | None, lease_ms: int
+    ) -> BackgroundToolJob | None:
         if not names:
             return None
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            self._expire(db)
             row = db.execute(
                 "SELECT id, name, args, supports_running_cancel FROM background_jobs "
                 "WHERE status = 'queued' "
@@ -313,23 +366,33 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
             ).fetchone()
             if row is None:
                 return None
-            db.execute("UPDATE background_jobs SET status = 'running' WHERE id = ?", (row["id"],))
+            db.execute(
+                "UPDATE background_jobs SET status = 'running', lease_token = ?, "
+                "lease_until = CASE WHEN ? IS NOT NULL "
+                "THEN (julianday('now') - 2440587.5) * 86400000 + ? END WHERE id = ?",
+                (lease_token, lease_token, lease_ms, row["id"]),
+            )
             return BackgroundToolJob(
                 row["id"], row["name"], row["args"], bool(row["supports_running_cancel"])
             )
 
-    def _finish(self, job_id: str, status: TerminalStatus, output: str) -> bool:
+    def _finish(
+        self, job_id: str, status: TerminalStatus, output: str, lease_token: str | None
+    ) -> bool:
         with closing(self._connect()) as db, db:
             result = db.execute(
                 "UPDATE background_jobs SET status = ?, output = ? "
                 "WHERE id = ? AND (status = 'cancel_requested' OR "
-                "(status = 'running' AND ? <> 'cancelled'))",
-                (status, output, job_id, status),
+                "(status = 'running' AND ? <> 'cancelled')) AND lease_token IS ? "
+                "AND (lease_token IS NULL OR "
+                "lease_until > (julianday('now') - 2440587.5) * 86400000)",
+                (status, output, job_id, status, lease_token),
             )
             return result.rowcount == 1
 
     def _completed(self, thread_id: str, seen: set[str]) -> list[BackgroundToolResult]:
-        with closing(self._connect()) as db:
+        with closing(self._connect()) as db, db:
+            self._expire(db, thread_id)
             rows = db.execute(
                 "SELECT id, call_id, name, status, output FROM background_jobs "
                 "WHERE thread_id = ? AND status IN ('succeeded', 'failed', 'cancelled') "
@@ -356,7 +419,8 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
         return _snapshot(*row[:5], supports_running_cancel=bool(row[5]))
 
     def _status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
-        with closing(self._connect()) as db:
+        with closing(self._connect()) as db, db:
+            self._expire(db, thread_id)
             return self._read_status(db, thread_id, job_id)
 
     def _cancel(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
@@ -373,12 +437,40 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
             )
             return _cancellation_snapshot(self._read_status(db, thread_id, job_id))
 
-    def _report_progress(self, job_id: str, progress: str) -> bool:
+    def _report_progress(self, job_id: str, progress: str, lease_token: str | None) -> bool:
         with closing(self._connect()) as db, db:
             return (
                 db.execute(
-                    "UPDATE background_jobs SET progress = ? WHERE id = ? AND status = 'running'",
-                    (progress, job_id),
+                    "UPDATE background_jobs SET progress = ? "
+                    "WHERE id = ? AND status = 'running' AND lease_token IS ? "
+                    "AND (lease_token IS NULL OR "
+                    "lease_until > (julianday('now') - 2440587.5) * 86400000)",
+                    (progress, job_id, lease_token),
+                ).rowcount
+                == 1
+            )
+
+    @staticmethod
+    def _expire(db: sqlite3.Connection, thread_id: str | None = None) -> None:
+        db.execute(
+            "UPDATE background_jobs SET status = 'failed', output = ? "
+            "WHERE status IN ('running', 'cancel_requested') "
+            "AND lease_until <= (julianday('now') - 2440587.5) * 86400000 "
+            "AND thread_id = COALESCE(?, thread_id)",
+            (_WORKER_LOST, thread_id),
+        )
+
+    def _renew_lease(self, job_id: str, lease_token: str, lease_ms: int) -> bool:
+        with closing(self._connect()) as db, db:
+            return (
+                db.execute(
+                    "UPDATE background_jobs "
+                    "SET lease_until = MAX(lease_until, "
+                    "(julianday('now') - 2440587.5) * 86400000 + ?) "
+                    "WHERE id = ? AND lease_token = ? "
+                    "AND status IN ('running', 'cancel_requested') "
+                    "AND lease_until > (julianday('now') - 2440587.5) * 86400000",
+                    (lease_ms, job_id, lease_token),
                 ).rowcount
                 == 1
             )
@@ -450,7 +542,13 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
                 conn.execute(
                     "ALTER TABLE langchain_background_jobs ADD COLUMN IF NOT EXISTS progress TEXT, "
                     "ADD COLUMN IF NOT EXISTS supports_running_cancel BOOLEAN "
-                    "NOT NULL DEFAULT FALSE"
+                    "NOT NULL DEFAULT FALSE, ADD COLUMN IF NOT EXISTS lease_token TEXT, "
+                    "ADD COLUMN IF NOT EXISTS lease_until TIMESTAMPTZ"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS langchain_background_jobs_lease "
+                    "ON langchain_background_jobs(namespace, lease_until) "
+                    "WHERE status IN ('running', 'cancel_requested')"
                 )
                 conn.execute(
                     """CREATE INDEX IF NOT EXISTS langchain_background_jobs_queue
@@ -484,36 +582,46 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
                 msg = "Replayed background tool call has different arguments"
                 raise ValueError(msg)
 
-    def _claim(self, names: tuple[str, ...]) -> BackgroundToolJob | None:
+    def _claim(
+        self, names: tuple[str, ...], lease_token: str | None, lease_ms: int
+    ) -> BackgroundToolJob | None:
         self._initialize()
         with self._pool.connection() as conn, conn.transaction():
+            self._expire(conn)
             row = conn.execute(
                 """WITH next_job AS (
                     SELECT id FROM langchain_background_jobs
                     WHERE namespace = %s AND status = 'queued' AND name = ANY(%s)
                     ORDER BY seq LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
-                UPDATE langchain_background_jobs AS job SET status = 'running'
+                UPDATE langchain_background_jobs AS job SET status = 'running', lease_token = %s,
+                    lease_until = CASE WHEN %s::text IS NOT NULL
+                    THEN clock_timestamp() + %s * interval '1 millisecond' END
                 FROM next_job WHERE job.namespace = %s AND job.id = next_job.id
                 RETURNING job.id, job.name, job.args, job.supports_running_cancel""",
-                (self._namespace, list(names), self._namespace),
+                (self._namespace, list(names), lease_token, lease_token, lease_ms, self._namespace),
             ).fetchone()
             return BackgroundToolJob(*row) if row is not None else None
 
-    def _finish(self, job_id: str, status: TerminalStatus, output: str) -> bool:
+    def _finish(
+        self, job_id: str, status: TerminalStatus, output: str, lease_token: str | None
+    ) -> bool:
         self._initialize()
         with self._pool.connection() as conn, conn.transaction():
             cursor = conn.execute(
                 "UPDATE langchain_background_jobs SET status = %s, output = %s "
                 "WHERE namespace = %s AND id = %s AND "
-                "(status = 'cancel_requested' OR (status = 'running' AND %s <> 'cancelled'))",
-                (status, output, self._namespace, job_id, status),
+                "(status = 'cancel_requested' OR (status = 'running' AND %s <> 'cancelled')) "
+                "AND lease_token IS NOT DISTINCT FROM %s "
+                "AND (lease_token IS NULL OR lease_until > clock_timestamp())",
+                (status, output, self._namespace, job_id, status, lease_token),
             )
             return cursor.rowcount == 1
 
     def _completed(self, thread_id: str, seen: set[str]) -> list[BackgroundToolResult]:
         self._initialize()
-        with self._pool.connection() as conn:
+        with self._pool.connection() as conn, conn.transaction():
+            self._expire(conn, thread_id)
             rows = conn.execute(
                 """SELECT id, call_id, name, status, output FROM langchain_background_jobs
                 WHERE namespace = %s AND thread_id = %s
@@ -538,7 +646,8 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
 
     def _status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         self._initialize()
-        with self._pool.connection() as conn:
+        with self._pool.connection() as conn, conn.transaction():
+            self._expire(conn, thread_id)
             return self._read_status(conn, thread_id, job_id)
 
     def _cancel(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
@@ -555,14 +664,40 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
             )
             return _cancellation_snapshot(self._read_status(conn, thread_id, job_id))
 
-    def _report_progress(self, job_id: str, progress: str) -> bool:
+    def _report_progress(self, job_id: str, progress: str, lease_token: str | None) -> bool:
         self._initialize()
         with self._pool.connection() as conn, conn.transaction():
             return (
                 conn.execute(
                     "UPDATE langchain_background_jobs SET progress = %s "
-                    "WHERE namespace = %s AND id = %s AND status = 'running'",
-                    (progress, self._namespace, job_id),
+                    "WHERE namespace = %s AND id = %s AND status = 'running' "
+                    "AND lease_token IS NOT DISTINCT FROM %s "
+                    "AND (lease_token IS NULL OR lease_until > clock_timestamp())",
+                    (progress, self._namespace, job_id, lease_token),
+                ).rowcount
+                == 1
+            )
+
+    def _expire(self, conn: _PostgresConnection, thread_id: str | None = None) -> None:
+        conn.execute(
+            "UPDATE langchain_background_jobs SET status = 'failed', output = %s "
+            "WHERE namespace = %s AND status IN ('running', 'cancel_requested') "
+            "AND lease_until <= clock_timestamp() AND thread_id = COALESCE(%s, thread_id)",
+            (_WORKER_LOST, self._namespace, thread_id),
+        )
+
+    def _renew_lease(self, job_id: str, lease_token: str, lease_ms: int) -> bool:
+        self._initialize()
+        with self._pool.connection() as conn, conn.transaction():
+            return (
+                conn.execute(
+                    "UPDATE langchain_background_jobs "
+                    "SET lease_until = GREATEST(lease_until, "
+                    "clock_timestamp() + %s * interval '1 millisecond') "
+                    "WHERE namespace = %s AND id = %s AND lease_token = %s "
+                    "AND status IN ('running', 'cancel_requested') "
+                    "AND lease_until > clock_timestamp()",
+                    (lease_ms, self._namespace, job_id, lease_token),
                 ).rowcount
                 == 1
             )
@@ -599,9 +734,16 @@ redis.call('ZADD', KEYS[3], job.seq, ARGV[1])
 return 1
 """
 
-_REDIS_CLAIM = """
+_REDIS_CLOCK = """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+"""
+
+_REDIS_CLAIM = (
+    _REDIS_CLOCK
+    + """
 local selected, selected_key, score
-for i = 2, #KEYS do
+for i = 3, #KEYS do
     local first = redis.call('ZRANGE', KEYS[i], 0, 0, 'WITHSCORES')
     if #first > 0 and (not score or tonumber(first[2]) < score) then
         selected, selected_key, score = first[1], KEYS[i], tonumber(first[2])
@@ -611,22 +753,38 @@ if not selected then return false end
 local job = cjson.decode(redis.call('HGET', KEYS[1], selected))
 if job.status ~= 'queued' then return redis.error_reply('invalid background job queue state') end
 job.status = 'running'
+if ARGV[1] ~= '' then
+    job.lease_token = ARGV[1]
+    job.lease_until = now + tonumber(ARGV[2])
+    redis.call('ZADD', KEYS[2], job.lease_until, selected)
+end
 redis.call('HSET', KEYS[1], selected, cjson.encode(job))
 redis.call('ZREM', selected_key, selected)
 return {selected, job.name, job.args, job.supports_running_cancel == true and '1' or '0'}
 """
+)
 
-_REDIS_FINISH = """
+_REDIS_FINISH = (
+    _REDIS_CLOCK
+    + """
 local record = redis.call('HGET', KEYS[1], ARGV[1])
 if not record then return 0 end
 local job = cjson.decode(record)
 if job.status ~= 'cancel_requested' and
     (job.status ~= 'running' or ARGV[2] == 'cancelled') then return 0 end
+if ARGV[5] == 'expired' then
+    if not job.lease_until or job.lease_until > now then return 0 end
+elseif (job.lease_token or '') ~= ARGV[4] or
+    (job.lease_until and job.lease_until <= now) then
+    return 0
+end
 job.status, job.output = ARGV[2], ARGV[3]
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(job))
 redis.call('ZADD', KEYS[2], job.seq, ARGV[1])
+redis.call('ZREM', KEYS[3], ARGV[1])
 return 1
 """
+)
 
 
 _REDIS_CANCEL = """
@@ -648,15 +806,42 @@ redis.call('HSET', KEYS[1], ARGV[1], updated)
 return updated
 """
 
-_REDIS_PROGRESS = """
+_REDIS_PROGRESS = (
+    _REDIS_CLOCK
+    + """
 local raw = redis.call('HGET', KEYS[1], ARGV[1])
 if not raw then return 0 end
 local job = cjson.decode(raw)
-if job.status ~= 'running' then return 0 end
+if job.status ~= 'running' or (job.lease_token or '') ~= ARGV[3] or
+    (job.lease_until and job.lease_until <= now) then return 0 end
 job.progress = ARGV[2]
 redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(job))
 return 1
 """
+)
+
+
+_REDIS_RENEW = (
+    _REDIS_CLOCK
+    + """
+local raw = redis.call('HGET', KEYS[1], ARGV[1])
+if not raw then return 0 end
+local job = cjson.decode(raw)
+if (job.status ~= 'running' and job.status ~= 'cancel_requested') or
+    job.lease_token ~= ARGV[2] or job.lease_until <= now then return 0 end
+job.lease_until = math.max(job.lease_until, now + tonumber(ARGV[3]))
+redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(job))
+redis.call('ZADD', KEYS[2], job.lease_until, ARGV[1])
+return 1
+"""
+)
+
+_REDIS_EXPIRED = (
+    _REDIS_CLOCK
+    + """
+return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 128)
+"""
+)
 
 
 class _RedisClient(Protocol):
@@ -686,6 +871,7 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
         digest = hashlib.sha256(namespace.encode()).hexdigest()
         self._prefix = f"langchain:background:{{{digest}}}:"
         self._jobs = f"{self._prefix}jobs"
+        self._leases = f"{self._prefix}leases"
 
     def _queue(self, name: str) -> str:
         return f"{self._prefix}queue:{name}"
@@ -717,27 +903,66 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
             msg = "Replayed background tool call has different arguments"
             raise ValueError(msg)
 
-    def _claim(self, names: tuple[str, ...]) -> BackgroundToolJob | None:
-        keys = [self._jobs, *(self._queue(name) for name in names)]
-        row = cast("list[bytes | str] | None", self._client.eval(_REDIS_CLAIM, len(keys), *keys))
+    def _claim(
+        self, names: tuple[str, ...], lease_token: str | None, lease_ms: int
+    ) -> BackgroundToolJob | None:
+        self._reap_expired()
+        keys = [self._jobs, self._leases, *(self._queue(name) for name in names)]
+        row = cast(
+            "list[bytes | str] | None",
+            self._client.eval(_REDIS_CLAIM, len(keys), *keys, lease_token or "", str(lease_ms)),
+        )
         if not row:
             return None
         job_id, name, args, flag = (v.decode() if isinstance(v, bytes) else v for v in row)
         return BackgroundToolJob(job_id, name, args, flag == "1")
 
-    def _finish(self, job_id: str, status: TerminalStatus, output: str) -> bool:
+    def _finish(
+        self, job_id: str, status: TerminalStatus, output: str, lease_token: str | None
+    ) -> bool:
         current = cast("bytes | str | None", self._client.hget(self._jobs, job_id))
         if current is None:
             return False
-        thread_id = json.loads(current)["thread"]
+        return self._finish_in_thread(
+            job_id, json.loads(current)["thread"], status, output, lease_token or ""
+        )
+
+    def _finish_in_thread(
+        self,
+        job_id: str,
+        thread_id: str,
+        status: TerminalStatus,
+        output: str,
+        lease_token: str = "",
+        *,
+        expired: bool = False,
+    ) -> bool:
         return (
             self._client.eval(
-                _REDIS_FINISH, 2, self._jobs, self._results(thread_id), job_id, status, output
+                _REDIS_FINISH,
+                3,
+                self._jobs,
+                self._results(thread_id),
+                self._leases,
+                job_id,
+                status,
+                output,
+                lease_token,
+                "expired" if expired else "normal",
             )
             == 1
         )
 
+    def _reap_expired(self) -> None:
+        ids = cast("list[bytes | str]", self._client.eval(_REDIS_EXPIRED, 1, self._leases))
+        for data in ids:
+            job_id = data.decode() if isinstance(data, bytes) else data
+            row = self._read(job_id)
+            if row:
+                self._finish_in_thread(job_id, row["thread"], "failed", _WORKER_LOST, expired=True)
+
     def _completed(self, thread_id: str, seen: set[str]) -> list[BackgroundToolResult]:
+        self._reap_expired()
         ids = cast("list[bytes | str]", self._client.zrange(self._results(thread_id), 0, -1))
         unread = [v.decode() if isinstance(v, bytes) else v for v in ids]
         unread = [v for v in unread if v not in seen]
@@ -766,7 +991,15 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
 
     def _status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         row = self._read(job_id)
-        return self._to_snapshot(job_id, row) if row and row["thread"] == thread_id else None
+        if not row or row["thread"] != thread_id:
+            return None
+        if (
+            row.get("lease_token")
+            and row["status"] in {"running", "cancel_requested"}
+            and self._finish_in_thread(job_id, thread_id, "failed", _WORKER_LOST, expired=True)
+        ):
+            row = self._read(job_id) or row
+        return self._to_snapshot(job_id, row)
 
     def _cancel(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         row = self._read(job_id)
@@ -791,8 +1024,19 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
             else None
         )
 
-    def _report_progress(self, job_id: str, progress: str) -> bool:
-        return self._client.eval(_REDIS_PROGRESS, 1, self._jobs, job_id, progress) == 1
+    def _report_progress(self, job_id: str, progress: str, lease_token: str | None) -> bool:
+        return (
+            self._client.eval(_REDIS_PROGRESS, 1, self._jobs, job_id, progress, lease_token or "")
+            == 1
+        )
+
+    def _renew_lease(self, job_id: str, lease_token: str, lease_ms: int) -> bool:
+        return (
+            self._client.eval(
+                _REDIS_RENEW, 2, self._jobs, self._leases, job_id, lease_token, str(lease_ms)
+            )
+            == 1
+        )
 
     def _cancellation_requested(self, job_id: str) -> bool:
         row = self._read(job_id)

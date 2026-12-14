@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+from contextlib import suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
+from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -15,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 from typing_extensions import override
 
 from langchain.agents.middleware.background_tool_backends import (
+    DEFAULT_LEASE_MS,
     BackgroundToolBackend,
     BackgroundToolJob,
     BackgroundToolResult,
@@ -36,6 +40,9 @@ if TYPE_CHECKING:
     from langgraph.types import Command
 
 
+logger = logging.getLogger(__name__)
+
+
 __all__ = [
     "BackgroundToolCancelledError",
     "BackgroundToolContext",
@@ -53,10 +60,13 @@ class BackgroundToolCancelledError(Exception):
 class BackgroundToolContext:
     """Worker-side access to bounded progress and cooperative cancellation."""
 
-    def __init__(self, job_id: str, backend: BackgroundToolBackend) -> None:
+    def __init__(
+        self, job_id: str, backend: BackgroundToolBackend, *, lease_token: str | None = None
+    ) -> None:
         """Bind operations to the job this worker claimed."""
         self.job_id = job_id
         self._backend = backend
+        self._lease_token = lease_token
 
     async def report_progress(self, progress: Any) -> bool:
         """Persist the latest JSON snapshot, at most 16 KiB of UTF-8.
@@ -68,7 +78,9 @@ class BackgroundToolContext:
             Whether the snapshot was stored for a still-running job.
         """
         return await self._backend.report_progress(
-            self.job_id, json.dumps(progress, ensure_ascii=False, allow_nan=False)
+            self.job_id,
+            json.dumps(progress, ensure_ascii=False, allow_nan=False),
+            lease_token=self._lease_token,
         )
 
     async def raise_if_cancelled(self) -> None:
@@ -119,8 +131,13 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         tools: Sequence[BaseTool],
         allow_agent_cancel: bool = False,
         cooperative_cancel_tools: Sequence[str] = (),
+        lease_ms: int = DEFAULT_LEASE_MS,
     ) -> None:
         """Register allowed, independently executable structured tools."""
+        if lease_ms <= 0:
+            msg = "Worker lease duration must be positive"
+            raise ValueError(msg)
+        self._lease_ms = lease_ms
         self._backend = backend
         self._registry: dict[str, StructuredTool] = {}
         self._schemas: dict[str, type[BaseModel]] = {}
@@ -261,25 +278,85 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         Returns:
             Whether a job was claimed, including jobs that completed with an error.
         """
-        job = await self._backend.claim(tuple(self._registry))
+        lease_token = uuid4().hex
+        claimed = asyncio.create_task(
+            self._backend.claim(
+                tuple(self._registry), lease_token=lease_token, lease_ms=self._lease_ms
+            )
+        )
+        try:
+            job = await asyncio.shield(claimed)
+        except asyncio.CancelledError:
+            # The storage thread can commit the claim after our await is cancelled.
+            with suppress(Exception):
+                job = await asyncio.wait_for(asyncio.shield(claimed), timeout=1)
+                if job:
+                    await self._record_worker_lost(job.id, lease_token)
+            raise
         if not job:
             return False
-        context = BackgroundToolContext(job.id, self._backend)
+        heartbeat = asyncio.create_task(self._renew_while_running(job.id, lease_token))
+        context = BackgroundToolContext(job.id, self._backend, lease_token=lease_token)
         token = _current_background_tool.set(context)
         try:
-            await context.raise_if_cancelled()
-            result = await self._registry[job.name].ainvoke(json.loads(job.args_json))
-            payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
-        except BackgroundToolCancelledError:
-            if not await self._backend.finish(job.id, "cancelled", '{"reason":"worker_confirmed"}'):
-                await self._backend.finish(job.id, "failed", '{"error":"unconfirmed_cancellation"}')
-        except Exception as exc:
-            await self._backend.finish(job.id, "failed", json.dumps({"error": type(exc).__name__}))
-        else:
-            await self._backend.finish(job.id, "succeeded", payload)
+            try:
+                await context.raise_if_cancelled()
+                result = await self._registry[job.name].ainvoke(json.loads(job.args_json))
+                payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            except BackgroundToolCancelledError:
+                if not await self._backend.finish(
+                    job.id, "cancelled", '{"reason":"worker_confirmed"}', lease_token=lease_token
+                ):
+                    await self._backend.finish(
+                        job.id,
+                        "failed",
+                        '{"error":"unconfirmed_cancellation"}',
+                        lease_token=lease_token,
+                    )
+            except Exception as exc:
+                await self._backend.finish(
+                    job.id,
+                    "failed",
+                    json.dumps({"error": type(exc).__name__}),
+                    lease_token=lease_token,
+                )
+            else:
+                await self._backend.finish(job.id, "succeeded", payload, lease_token=lease_token)
+        except asyncio.CancelledError:
+            await self._record_worker_lost(job.id, lease_token)
+            raise
         finally:
             _current_background_tool.reset(token)
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
         return True
+
+    async def _record_worker_lost(self, job_id: str, lease_token: str) -> None:
+        try:
+            await asyncio.wait_for(
+                self._backend.finish(
+                    job_id,
+                    "failed",
+                    '{"error":"worker_lost_outcome_unknown"}',
+                    lease_token=lease_token,
+                ),
+                timeout=1,
+            )
+        except Exception:
+            # A subsequent reader or worker will settle the expired lease.
+            logger.warning("Background worker cleanup failed; will recover after lease expiry")
+
+    async def _renew_while_running(self, job_id: str, lease_token: str) -> None:
+        while True:
+            await asyncio.sleep(self._lease_ms / 3000)
+            try:
+                if not await self._backend.renew_lease(
+                    job_id, lease_token, lease_ms=self._lease_ms
+                ):
+                    return
+            except Exception:
+                # Fenced writes cannot succeed once the database lease expires.
+                logger.warning("Could not refresh background worker lease")
 
     async def job_status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         """Look up a job scoped to a trusted, authenticated thread identifier."""
