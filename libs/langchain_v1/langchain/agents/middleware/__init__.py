@@ -6,7 +6,6 @@ from langchain.agents.middleware._trace_policy import configure_trace_policy
 from langchain.agents.middleware.auto_mode import AutoModeMiddleware
 from langchain.agents.middleware.background_tool_backends import (
     BackgroundToolBackend,
-    BackgroundToolControlBackend,
     BackgroundToolJob,
     BackgroundToolResult,
     BackgroundToolSnapshot,
@@ -83,7 +82,6 @@ __all__ = [
     "BackgroundToolBackend",
     "BackgroundToolCancelledError",
     "BackgroundToolContext",
-    "BackgroundToolControlBackend",
     "BackgroundToolJob",
     "BackgroundToolMiddleware",
     "BackgroundToolResult",

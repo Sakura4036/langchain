@@ -64,12 +64,16 @@ scoped to the runner's thread and do not wait on its turn lock. The agent can
 use `background_tool_status(job_id)`. If the agent should also be able to
 request cancellation, use `allow_agent_cancel=True` on the middleware. Apply a
 human approval rule to `cancel_background_tool` if that operation requires it.
-A custom backend that supplies only the original four operations does not
-automatically expose these tools; it can implement `BackgroundToolControlBackend`.
+Job lifecycle and progress are part of the single `BackgroundToolBackend` interface.
 
-Queued jobs can be cancelled atomically before a worker takes them. A running
-job changes to `cancel_requested` first. It only changes to `cancelled` when
-the worker confirms that it stopped. If a tool cannot stop and actually
+Queued jobs can be cancelled atomically before a worker takes them. A tool
+must opt in by name via `cooperative_cancel_tools` to allow cancellation after
+claim. That capability is stored on each job. A running job that has not
+opted in stays running and returns `cancel_outcome: "unsupported"` without
+changing its progress or output. Use the status response's `can_cancel` flag
+to decide whether to display a cancel button. A running opted-in job changes
+to `cancel_requested` first, then to `cancelled` only when the worker confirms
+that it stopped. If a tool cannot stop and actually
 finishes, the real result wins. Cancellation never rolls back external effects.
 Check cancellation periodically in long-lived async tools, and run cleanup
 when the check raises. For a subprocess or an external job, request and
@@ -98,6 +102,13 @@ async def summarize(chapters: list[str]) -> list[str]:
                 "partial_result": previews[-1],
             })
     return previews
+
+
+middleware = BackgroundToolMiddleware(
+    backend,
+    tools=[summarize],
+    cooperative_cancel_tools=["summarize"],
+)
 ```
 
 The status response contains the job state, most recent progress snapshot
@@ -130,8 +141,10 @@ protocol support is out of scope for this patch.
 
 ## Choose a task backend
 
-The `BackgroundToolBackend` protocol has four async methods: `submit`,
-`claim`, `finish`, and `completed`. The middleware and runner do not branch by
+The `BackgroundToolBackend` protocol covers dispatch (`submit`, `claim`,
+`finish`, `completed`) and job controls (`status`, `cancel`, `report_progress`,
+`cancellation_requested`). Individual tools do not have to report progress
+or support cancellation after claim. The middleware and runner do not branch by
 backend type. Upgrade all workers serving a queue together before enabling
 cancellation; older workers do not understand pending cancellation states. The built-in adapters use synchronous clients in a thread, so
 you do not need to add a driver when using SQLite.

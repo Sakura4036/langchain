@@ -14,7 +14,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
-    BackgroundToolControlBackend,
+    BackgroundToolBackend,
     BackgroundToolJob,
     BackgroundToolMiddleware,
     BackgroundToolRunner,
@@ -29,7 +29,7 @@ from tests.unit_tests.agents.model import FakeToolCallingModel
 @pytest.fixture(params=["sqlite", "postgres", "redis"])
 def backend_pair(
     request: pytest.FixtureRequest, tmp_path: Path
-) -> Iterator[tuple[BackgroundToolControlBackend, BackgroundToolControlBackend]]:
+) -> Iterator[tuple[BackgroundToolBackend, BackgroundToolBackend]]:
     """Represent two independent backend instances sharing one durable store."""
     namespace = f"test-{uuid4().hex}"
     if request.param == "sqlite":
@@ -64,7 +64,7 @@ def backend_pair(
 
 
 async def test_idempotent_submit_and_conflicting_replay(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
     job = BackgroundToolJob("job", "render", '{"text":"海"}')
@@ -86,7 +86,7 @@ async def test_idempotent_submit_and_conflicting_replay(
 
 
 async def test_fifo_and_worker_name_filters(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
     jobs = [BackgroundToolJob(str(i), name, "{}") for i, name in enumerate(["pdf", "image", "pdf"])]
@@ -101,7 +101,7 @@ async def test_fifo_and_worker_name_filters(
 
 
 async def test_terminal_transition_and_result_scoping(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
     a = BackgroundToolJob("a", "pdf", "{}")
@@ -139,7 +139,7 @@ async def test_terminal_transition_and_result_scoping(
 
 
 async def test_agent_nonblocking_delivery_on_every_backend(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
     started, release = asyncio.Event(), asyncio.Event()
@@ -194,11 +194,15 @@ async def test_agent_nonblocking_delivery_on_every_backend(
 
 
 async def test_cancellation_and_progress_transitions(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
     for job_id in ("queued", "running"):
-        await first.submit(BackgroundToolJob(job_id, "render", "{}"), "owner", f"call-{job_id}")
+        await first.submit(
+            BackgroundToolJob(job_id, "render", "{}", supports_running_cancel=True),
+            "owner",
+            f"call-{job_id}",
+        )
 
     assert await second.status("intruder", "queued") is None
     assert await second.cancel("intruder", "queued") is None
@@ -230,7 +234,7 @@ async def test_cancellation_and_progress_transitions(
 
 
 async def test_agent_status_and_worker_cooperative_stop(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
     ready, release = asyncio.Event(), asyncio.Event()
@@ -263,7 +267,9 @@ async def test_agent_status_and_worker_cooperative_stop(
             [],
         ]
     )
-    mw = BackgroundToolMiddleware(first, tools=[render], allow_agent_cancel=True)
+    mw = BackgroundToolMiddleware(
+        first, tools=[render], allow_agent_cancel=True, cooperative_cancel_tools=["render"]
+    )
     worker_mw = BackgroundToolMiddleware(second, tools=[render])
     runner = BackgroundToolRunner(
         create_agent(model, middleware=[mw], checkpointer=InMemorySaver()), mw, thread_id="owner"
@@ -306,10 +312,12 @@ async def test_agent_status_and_worker_cooperative_stop(
 
 
 async def test_completed_noncooperative_work_wins_without_false_cancellation(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
-    await first.submit(BackgroundToolJob("job", "render", "{}"), "owner", "call")
+    await first.submit(
+        BackgroundToolJob("job", "render", "{}", supports_running_cancel=True), "owner", "call"
+    )
     assert await first.claim(("render",)) is not None
     result = await second.cancel("owner", "job")
     assert result is not None
@@ -322,12 +330,14 @@ async def test_completed_noncooperative_work_wins_without_false_cancellation(
 
 
 async def test_queued_cancel_claim_race(
-    backend_pair: tuple[BackgroundToolControlBackend, BackgroundToolControlBackend],
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
 ) -> None:
     first, second = backend_pair
     for number in range(8):
         job_id = f"race-{number}"
-        await first.submit(BackgroundToolJob(job_id, "render", "{}"), "owner", job_id)
+        await first.submit(
+            BackgroundToolJob(job_id, "render", "{}", supports_running_cancel=True), "owner", job_id
+        )
         claimed, cancellation = await asyncio.gather(
             first.claim(("render",)), second.cancel("owner", job_id)
         )
@@ -339,3 +349,60 @@ async def test_queued_cancel_claim_race(
             assert cancellation["status"] == "cancel_requested"
             assert await first.finish(job_id, "cancelled", "null")
         assert await second.claim(("render",)) is None
+
+
+async def test_uncooperative_tool_keeps_running_and_status_stays_available(
+    backend_pair: tuple[BackgroundToolBackend, BackgroundToolBackend],
+) -> None:
+    first, second = backend_pair
+    started, release = asyncio.Event(), asyncio.Event()
+
+    @tool
+    async def render() -> str:
+        """Render without reporting progress or checking cancellation."""
+        started.set()
+        await release.wait()
+        return "finished"
+
+    model = FakeToolCallingModel(
+        tool_calls=[[{"name": "background_render", "args": {}, "id": "launch"}], [], []]
+    )
+    mw = BackgroundToolMiddleware(first, tools=[render])
+    worker_mw = BackgroundToolMiddleware(second, tools=[render])
+    runner = BackgroundToolRunner(
+        create_agent(model, middleware=[mw], checkpointer=InMemorySaver()), mw, thread_id="owner"
+    )
+    initial = await runner.ainvoke({"messages": [HumanMessage("start")]})
+    receipt = next(m for m in initial["messages"] if isinstance(m, ToolMessage))
+    job_id = json.loads(receipt.text)["job_id"]
+    queued = await runner.job_status(job_id)
+    assert queued is not None
+    assert queued["can_cancel"] is True
+    worker = asyncio.create_task(worker_mw.run_one())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        rejected = await runner.cancel_job(job_id)
+        assert rejected is not None
+        assert rejected["cancel_outcome"] == "unsupported"
+        assert rejected["status"] == "running"
+        assert rejected["can_cancel"] is False
+        snapshot = await runner.job_status(job_id)
+        assert snapshot is not None
+        assert snapshot["progress"] is None
+        assert snapshot["status"] == "running"
+        assert not await second.cancellation_requested(job_id)
+        assert not worker.done()
+        release.set()
+        assert await worker
+        completed = await runner.job_status(job_id)
+        assert completed is not None
+        assert completed["status"] == "succeeded"
+
+        await first.submit(BackgroundToolJob("queued-only", "render", "{}"), "owner", "other")
+        cancelled = await runner.cancel_job("queued-only")
+        assert cancelled is not None
+        assert cancelled["status"] == "cancelled"
+        assert await second.claim(("render",)) is None
+    finally:
+        release.set()
+        await asyncio.wait_for(worker, 5)

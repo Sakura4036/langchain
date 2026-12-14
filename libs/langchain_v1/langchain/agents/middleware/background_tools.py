@@ -16,7 +16,6 @@ from typing_extensions import override
 
 from langchain.agents.middleware.background_tool_backends import (
     BackgroundToolBackend,
-    BackgroundToolControlBackend,
     BackgroundToolJob,
     BackgroundToolResult,
     BackgroundToolSnapshot,
@@ -54,7 +53,7 @@ class BackgroundToolCancelledError(Exception):
 class BackgroundToolContext:
     """Worker-side access to bounded progress and cooperative cancellation."""
 
-    def __init__(self, job_id: str, backend: BackgroundToolControlBackend) -> None:
+    def __init__(self, job_id: str, backend: BackgroundToolBackend) -> None:
         """Bind operations to the job this worker claimed."""
         self.job_id = job_id
         self._backend = backend
@@ -106,7 +105,8 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
     Args:
         backend: Shared durable job and result backend.
         tools: Explicitly allowed tools whose arguments and outputs are JSON data.
-        allow_agent_cancel: Expose cancellation to the agent if the backend supports it.
+        cooperative_cancel_tools: Names of registered tools that can stop cooperatively.
+        allow_agent_cancel: Expose cancellation to the agent.
             Keep disabled if cancellation must be performed by the user-facing application.
     """
 
@@ -118,13 +118,10 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         *,
         tools: Sequence[BaseTool],
         allow_agent_cancel: bool = False,
+        cooperative_cancel_tools: Sequence[str] = (),
     ) -> None:
         """Register allowed, independently executable structured tools."""
         self._backend = backend
-        self._controls = backend if isinstance(backend, BackgroundToolControlBackend) else None
-        if allow_agent_cancel and self._controls is None:
-            msg = "Agent cancellation requires a BackgroundToolControlBackend"
-            raise ValueError(msg)
         self._registry: dict[str, StructuredTool] = {}
         self._schemas: dict[str, type[BaseModel]] = {}
         aliases: dict[str, StructuredTool] = {}
@@ -162,25 +159,28 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
             )
         self._aliases = aliases
         self.tools = list(aliases.values())
-        if self._controls is not None:
+        self._cooperative = frozenset(f"background_{name}" for name in cooperative_cancel_tools)
+        if unknown := self._cooperative.difference(self._registry):
+            msg = f"Unknown cooperative cancellation tools: {sorted(unknown)}"
+            raise ValueError(msg)
+        self.tools.append(
+            StructuredTool.from_function(
+                coroutine=self._status_tool,
+                name="background_tool_status",
+                description="Check a background job in the current thread by ID.",
+            )
+        )
+        if allow_agent_cancel:
             self.tools.append(
                 StructuredTool.from_function(
-                    coroutine=self._status_tool,
-                    name="background_tool_status",
-                    description="Check a background job in the current thread by ID.",
+                    coroutine=self._cancel_tool,
+                    name="cancel_background_tool",
+                    description=(
+                        "When asked to stop a job, request its cancellation by ID. "
+                        "A running job may still be stopping."
+                    ),
                 )
             )
-            if allow_agent_cancel:
-                self.tools.append(
-                    StructuredTool.from_function(
-                        coroutine=self._cancel_tool,
-                        name="cancel_background_tool",
-                        description=(
-                            "When asked to stop a job, request its cancellation by ID. "
-                            "A running job may still be stopping."
-                        ),
-                    )
-                )
 
     @override
     async def awrap_tool_call(
@@ -213,7 +213,12 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
                 "Invalid background tool arguments", tool_call_id=call_id, status="error"
             )
         key = json.dumps([info.thread_id, source.id, call_id], ensure_ascii=False)
-        job = BackgroundToolJob(hashlib.sha256(key.encode()).hexdigest(), name, args_json)
+        job = BackgroundToolJob(
+            hashlib.sha256(key.encode()).hexdigest(),
+            name,
+            args_json,
+            supports_running_cancel=name in self._cooperative,
+        )
         await self._backend.submit(job, info.thread_id, call_id)
         return ToolMessage(
             json.dumps({"status": "accepted", "job_id": job.id}),
@@ -259,17 +264,14 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         job = await self._backend.claim(tuple(self._registry))
         if not job:
             return False
-        context = BackgroundToolContext(job.id, self._controls) if self._controls else None
+        context = BackgroundToolContext(job.id, self._backend)
         token = _current_background_tool.set(context)
         try:
-            if context is not None:
-                await context.raise_if_cancelled()
+            await context.raise_if_cancelled()
             result = await self._registry[job.name].ainvoke(json.loads(job.args_json))
             payload = json.dumps(result, ensure_ascii=False, allow_nan=False)
         except BackgroundToolCancelledError:
-            if context is None or not await self._backend.finish(
-                job.id, "cancelled", '{"reason":"worker_confirmed"}'
-            ):
+            if not await self._backend.finish(job.id, "cancelled", '{"reason":"worker_confirmed"}'):
                 await self._backend.finish(job.id, "failed", '{"error":"unconfirmed_cancellation"}')
         except Exception as exc:
             await self._backend.finish(job.id, "failed", json.dumps({"error": type(exc).__name__}))
@@ -281,17 +283,11 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
 
     async def job_status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         """Look up a job scoped to a trusted, authenticated thread identifier."""
-        if self._controls is None:
-            msg = "The configured backend does not support job status"
-            raise NotImplementedError(msg)
-        return await self._controls.status(thread_id, job_id)
+        return await self._backend.status(thread_id, job_id)
 
     async def cancel_job(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         """Cancel or request cancellation for a job in the authenticated thread."""
-        if self._controls is None:
-            msg = "The configured backend does not support job cancellation"
-            raise NotImplementedError(msg)
-        return await self._controls.cancel(thread_id, job_id)
+        return await self._backend.cancel(thread_id, job_id)
 
     @staticmethod
     def _current_thread(runtime: ToolRuntime[Any, Any]) -> str:

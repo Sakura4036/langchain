@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from contextlib import closing
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -31,6 +31,7 @@ class BackgroundToolJob:
     id: str
     name: str
     args_json: str
+    supports_running_cancel: bool = False
 
 
 class BackgroundToolResult(TypedDict):
@@ -42,6 +43,18 @@ class BackgroundToolResult(TypedDict):
     tool: str
     status: TerminalStatus
     output: Any
+
+
+class BackgroundToolSnapshot(TypedDict):
+    """Thread-scoped lifecycle state and the latest optional progress report."""
+
+    job_id: str
+    tool: str
+    status: BackgroundToolStatus
+    progress: Any
+    output: Any
+    can_cancel: bool
+    cancel_outcome: NotRequired[Literal["unsupported"]]
 
 
 class BackgroundToolBackend(Protocol):
@@ -67,21 +80,6 @@ class BackgroundToolBackend(Protocol):
         """Read terminal results for this thread, excluding checkpointed IDs."""
         ...
 
-
-class BackgroundToolSnapshot(TypedDict):
-    """Thread-scoped lifecycle state and the latest optional progress report."""
-
-    job_id: str
-    tool: str
-    status: BackgroundToolStatus
-    progress: Any
-    output: Any
-
-
-@runtime_checkable
-class BackgroundToolControlBackend(BackgroundToolBackend, Protocol):
-    """Optional lifecycle controls for a durable background backend."""
-
     async def status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         """Read the current state for a job belonging to this thread."""
         ...
@@ -105,6 +103,8 @@ def _snapshot(
     status: BackgroundToolStatus,
     progress: str | None,
     output: str | None,
+    *,
+    supports_running_cancel: bool,
 ) -> BackgroundToolSnapshot:
     return {
         "job_id": job_id,
@@ -112,7 +112,16 @@ def _snapshot(
         "status": status,
         "progress": json.loads(progress) if progress is not None else None,
         "output": json.loads(output) if output is not None else None,
+        "can_cancel": status == "queued" or (status == "running" and supports_running_cancel),
     }
+
+
+def _cancellation_snapshot(
+    snapshot: BackgroundToolSnapshot | None,
+) -> BackgroundToolSnapshot | None:
+    if snapshot is not None and snapshot["status"] == "running" and not snapshot["can_cancel"]:
+        snapshot["cancel_outcome"] = "unsupported"
+    return snapshot
 
 
 def _result(
@@ -250,6 +259,12 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
                 cols = db.execute("PRAGMA table_info(background_jobs)")
                 if not any(row["name"] == "progress" for row in cols):
                     db.execute("ALTER TABLE background_jobs ADD COLUMN progress TEXT")
+                existing_columns = db.execute("PRAGMA table_info(background_jobs)")
+                if not any(row["name"] == "supports_running_cancel" for row in existing_columns):
+                    db.execute(
+                        "ALTER TABLE background_jobs ADD COLUMN supports_running_cancel "
+                        "INTEGER NOT NULL DEFAULT 0"
+                    )
             self._schema_ready = True
 
     def _connect(self) -> sqlite3.Connection:
@@ -265,14 +280,23 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
     def _submit(self, job: BackgroundToolJob, thread_id: str, call_id: str) -> None:
         with closing(self._connect()) as db, db:
             db.execute(
-                "INSERT INTO background_jobs (id, thread_id, call_id, name, args) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                (job.id, thread_id, call_id, job.name, job.args_json),
+                "INSERT INTO background_jobs "
+                "(id, thread_id, call_id, name, args, supports_running_cancel) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (job.id, thread_id, call_id, job.name, job.args_json, job.supports_running_cancel),
             )
             row = db.execute(
-                "SELECT name, args, thread_id, call_id FROM background_jobs WHERE id = ?", (job.id,)
+                "SELECT name, args, thread_id, call_id, supports_running_cancel "
+                "FROM background_jobs WHERE id = ?",
+                (job.id,),
             )
-            if tuple(row.fetchone()) != (job.name, job.args_json, thread_id, call_id):
+            if tuple(row.fetchone()) != (
+                job.name,
+                job.args_json,
+                thread_id,
+                call_id,
+                job.supports_running_cancel,
+            ):
                 msg = "Replayed background tool call has different arguments"
                 raise ValueError(msg)
 
@@ -282,14 +306,17 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT id, name, args FROM background_jobs WHERE status = 'queued' "
+                "SELECT id, name, args, supports_running_cancel FROM background_jobs "
+                "WHERE status = 'queued' "
                 "AND name IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT 1",
                 (json.dumps(names),),
             ).fetchone()
             if row is None:
                 return None
             db.execute("UPDATE background_jobs SET status = 'running' WHERE id = ?", (row["id"],))
-            return BackgroundToolJob(row["id"], row["name"], row["args"])
+            return BackgroundToolJob(
+                row["id"], row["name"], row["args"], bool(row["supports_running_cancel"])
+            )
 
     def _finish(self, job_id: str, status: TerminalStatus, output: str) -> bool:
         with closing(self._connect()) as db, db:
@@ -320,11 +347,13 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
         db: sqlite3.Connection, thread_id: str, job_id: str
     ) -> BackgroundToolSnapshot | None:
         row = db.execute(
-            "SELECT id, name, status, progress, output FROM background_jobs "
-            "WHERE id = ? AND thread_id = ?",
+            "SELECT id, name, status, progress, output, supports_running_cancel "
+            "FROM background_jobs WHERE id = ? AND thread_id = ?",
             (job_id, thread_id),
         ).fetchone()
-        return _snapshot(*row) if row is not None else None
+        if row is None:
+            return None
+        return _snapshot(*row[:5], supports_running_cancel=bool(row[5]))
 
     def _status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         with closing(self._connect()) as db:
@@ -337,10 +366,12 @@ class SQLiteBackgroundToolBackend(_ThreadedBackend):
                 SET output = CASE WHEN status = 'queued' THEN ? ELSE output END,
                     status = CASE WHEN status = 'queued' THEN 'cancelled'
                                   ELSE 'cancel_requested' END
-                WHERE id = ? AND thread_id = ? AND status IN ('queued', 'running')""",
+                WHERE id = ? AND thread_id = ? AND
+                      (status = 'queued' OR
+                       (status = 'running' AND supports_running_cancel = 1))""",
                 (_CANCELLED_IN_QUEUE, job_id, thread_id),
             )
-            return self._read_status(db, thread_id, job_id)
+            return _cancellation_snapshot(self._read_status(db, thread_id, job_id))
 
     def _report_progress(self, job_id: str, progress: str) -> bool:
         with closing(self._connect()) as db, db:
@@ -417,7 +448,9 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
                     )"""
                 )
                 conn.execute(
-                    "ALTER TABLE langchain_background_jobs ADD COLUMN IF NOT EXISTS progress TEXT"
+                    "ALTER TABLE langchain_background_jobs ADD COLUMN IF NOT EXISTS progress TEXT, "
+                    "ADD COLUMN IF NOT EXISTS supports_running_cancel BOOLEAN "
+                    "NOT NULL DEFAULT FALSE"
                 )
                 conn.execute(
                     """CREATE INDEX IF NOT EXISTS langchain_background_jobs_queue
@@ -433,16 +466,17 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
 
     def _submit(self, job: BackgroundToolJob, thread_id: str, call_id: str) -> None:
         self._initialize()
-        fields = (thread_id, call_id, job.name, job.args_json)
+        fields = (thread_id, call_id, job.name, job.args_json, job.supports_running_cancel)
         with self._pool.connection() as conn, conn.transaction():
             conn.execute(
                 """INSERT INTO langchain_background_jobs
-                (namespace, id, thread_id, call_id, name, args)
-                VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT(namespace, id) DO NOTHING""",
+                (namespace, id, thread_id, call_id, name, args, supports_running_cancel)
+                VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT(namespace, id) DO NOTHING""",
                 (self._namespace, job.id, *fields),
             )
             row = conn.execute(
-                "SELECT thread_id, call_id, name, args FROM langchain_background_jobs "
+                "SELECT thread_id, call_id, name, args, supports_running_cancel "
+                "FROM langchain_background_jobs "
                 "WHERE namespace = %s AND id = %s",
                 (self._namespace, job.id),
             ).fetchone()
@@ -461,7 +495,7 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
                 )
                 UPDATE langchain_background_jobs AS job SET status = 'running'
                 FROM next_job WHERE job.namespace = %s AND job.id = next_job.id
-                RETURNING job.id, job.name, job.args""",
+                RETURNING job.id, job.name, job.args, job.supports_running_cancel""",
                 (self._namespace, list(names), self._namespace),
             ).fetchone()
             return BackgroundToolJob(*row) if row is not None else None
@@ -493,11 +527,14 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
         self, conn: _PostgresConnection, thread_id: str, job_id: str
     ) -> BackgroundToolSnapshot | None:
         row = conn.execute(
-            "SELECT id, name, status, progress, output FROM langchain_background_jobs "
+            "SELECT id, name, status, progress, output, supports_running_cancel "
+            "FROM langchain_background_jobs "
             "WHERE namespace = %s AND id = %s AND thread_id = %s",
             (self._namespace, job_id, thread_id),
         ).fetchone()
-        return _snapshot(*row) if row is not None else None
+        if row is None:
+            return None
+        return _snapshot(*row[:5], supports_running_cancel=bool(row[5]))
 
     def _status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         self._initialize()
@@ -513,10 +550,10 @@ class PostgresBackgroundToolBackend(_ThreadedBackend):
                     status = CASE WHEN status = 'queued' THEN 'cancelled'
                                   ELSE 'cancel_requested' END
                 WHERE namespace = %s AND id = %s AND thread_id = %s
-                  AND status IN ('queued', 'running')""",
+                  AND (status = 'queued' OR (status = 'running' AND supports_running_cancel))""",
                 (_CANCELLED_IN_QUEUE, self._namespace, job_id, thread_id),
             )
-            return self._read_status(conn, thread_id, job_id)
+            return _cancellation_snapshot(self._read_status(conn, thread_id, job_id))
 
     def _report_progress(self, job_id: str, progress: str) -> bool:
         self._initialize()
@@ -549,7 +586,8 @@ if previous then
     local old = cjson.decode(previous)
     local new = cjson.decode(ARGV[2])
     if old.thread ~= new.thread or old.call_id ~= new.call_id
-        or old.name ~= new.name or old.args ~= new.args then
+        or old.name ~= new.name or old.args ~= new.args
+        or (old.supports_running_cancel == true) ~= (new.supports_running_cancel == true) then
         return 0
     end
     return 1
@@ -575,7 +613,7 @@ if job.status ~= 'queued' then return redis.error_reply('invalid background job 
 job.status = 'running'
 redis.call('HSET', KEYS[1], selected, cjson.encode(job))
 redis.call('ZREM', selected_key, selected)
-return {selected, job.name, job.args}
+return {selected, job.name, job.args, job.supports_running_cancel == true and '1' or '0'}
 """
 
 _REDIS_FINISH = """
@@ -600,7 +638,7 @@ if job.status == 'queued' then
     job.status, job.output = 'cancelled', ARGV[3]
     redis.call('ZREM', KEYS[2], ARGV[1])
     redis.call('ZADD', KEYS[3], job.seq, ARGV[1])
-elseif job.status == 'running' then
+elseif job.status == 'running' and job.supports_running_cancel == true then
     job.status = 'cancel_requested'
 else
     return raw
@@ -662,6 +700,7 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
                 "call_id": call_id,
                 "name": job.name,
                 "args": job.args_json,
+                "supports_running_cancel": job.supports_running_cancel,
                 "status": "queued",
             }
         )
@@ -683,7 +722,8 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
         row = cast("list[bytes | str] | None", self._client.eval(_REDIS_CLAIM, len(keys), *keys))
         if not row:
             return None
-        return BackgroundToolJob(*(v.decode() if isinstance(v, bytes) else v for v in row))
+        job_id, name, args, flag = (v.decode() if isinstance(v, bytes) else v for v in row)
+        return BackgroundToolJob(job_id, name, args, flag == "1")
 
     def _finish(self, job_id: str, status: TerminalStatus, output: str) -> bool:
         current = cast("bytes | str | None", self._client.hget(self._jobs, job_id))
@@ -715,7 +755,14 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
 
     @staticmethod
     def _to_snapshot(job_id: str, row: dict[str, Any]) -> BackgroundToolSnapshot:
-        return _snapshot(job_id, row["name"], row["status"], row.get("progress"), row.get("output"))
+        return _snapshot(
+            job_id,
+            row["name"],
+            row["status"],
+            row.get("progress"),
+            row.get("output"),
+            supports_running_cancel=row.get("supports_running_cancel", False),
+        )
 
     def _status(self, thread_id: str, job_id: str) -> BackgroundToolSnapshot | None:
         row = self._read(job_id)
@@ -738,7 +785,11 @@ class RedisBackgroundToolBackend(_ThreadedBackend):
                 _CANCELLED_IN_QUEUE,
             ),
         )
-        return self._to_snapshot(job_id, json.loads(changed)) if changed is not None else None
+        return (
+            _cancellation_snapshot(self._to_snapshot(job_id, json.loads(changed)))
+            if changed is not None
+            else None
+        )
 
     def _report_progress(self, job_id: str, progress: str) -> bool:
         return self._client.eval(_REDIS_PROGRESS, 1, self._jobs, job_id, progress) == 1
