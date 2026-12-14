@@ -341,6 +341,7 @@ class BackgroundToolRunner:
         self._middleware = middleware
         self._thread_id = thread_id
         self._lock = asyncio.Lock()
+        self._parked: set[str] = set()
 
     async def ainvoke(self, value: dict[str, Any] | Command[Any]) -> dict[str, Any]:
         """Send a user turn or resume an interrupt under the thread lock.
@@ -352,7 +353,9 @@ class BackgroundToolRunner:
             The agent output.
         """
         async with self._lock:
-            return await self._invoke(value)
+            output = await self._invoke(value)
+            self._parked.clear()
+            return output
 
     async def _invoke(self, value: dict[str, Any] | Command[Any]) -> dict[str, Any]:
         return await self._agent.ainvoke(
@@ -367,21 +370,35 @@ class BackgroundToolRunner:
         """Cancel or request cancellation without stopping the entire agent turn."""
         return await self._middleware.cancel_job(self._thread_id, job_id)
 
-    async def deliver_ready(self) -> dict[str, Any] | None:
+    async def deliver_ready(self, *, retry: bool = False) -> dict[str, Any] | None:
         """Continue an idle thread if previously unseen results are available.
 
+        Args:
+            retry: Allow another attempt at previously blocked results.
+
         Returns:
-            Agent output when a continuation ran, otherwise None.
+            Agent output only when the checkpoint consumed a pending result.
         """
         async with self._lock:
-            snapshot = await self._agent.aget_state(
-                {"configurable": {"thread_id": self._thread_id}}
-            )
+            config = {"configurable": {"thread_id": self._thread_id}}
+            snapshot = await self._agent.aget_state(config)
             if snapshot.next or snapshot.interrupts:
                 return None
             seen = set(snapshot.values.get("background_tool_results_seen", []))
-            ready = await self._middleware.completed(self._thread_id, seen)
-            return await self._invoke({"messages": []}) if ready else None
+            self._parked.difference_update(seen)
+            if retry:
+                self._parked.clear()
+            ready = await self._middleware.completed(self._thread_id, seen | self._parked)
+            if not ready:
+                return None
+            attempted = {event["job_id"] for event in ready}
+            output = await self._invoke({"messages": []})
+            latest = await self._agent.aget_state(config)
+            delivered = attempted.intersection(
+                latest.values.get("background_tool_results_seen", [])
+            )
+            self._parked.update(attempted - delivered)
+            return output if delivered else None
 
     async def watch(self, *, poll_interval: float = 0.25) -> AsyncIterator[dict[str, Any]]:
         """Yield unsolicited outputs while this host serves the thread.

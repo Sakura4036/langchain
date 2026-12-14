@@ -19,6 +19,7 @@ from langchain.agents.middleware import (
     BackgroundToolMiddleware,
     BackgroundToolRunner,
     HumanInTheLoopMiddleware,
+    ModelCallLimitMiddleware,
     SQLiteBackgroundToolBackend,
 )
 from tests.unit_tests.agents.model import FakeToolCallingModel
@@ -282,3 +283,42 @@ def _create_previous_sqlite_file(path: Path) -> None:
             "INSERT INTO background_jobs (id, thread_id, call_id, name, args) "
             "VALUES ('old-job', 'owner', 'old-call', 'old-tool', '{}')"
         )
+
+
+async def test_blocked_delivery_parks_until_explicit_retry(tmp_path: Path) -> None:
+    @tool
+    def render() -> str:
+        """Render a draft."""
+        return "finished"
+
+    model = FakeToolCallingModel(
+        tool_calls=[[{"name": "background_render", "args": {}, "id": "call-1"}], [], []]
+    )
+    limit = ModelCallLimitMiddleware(thread_limit=2)
+    backend = SQLiteBackgroundToolBackend(tmp_path / "jobs.db")
+    middleware = BackgroundToolMiddleware(backend, tools=[render])
+    runner = BackgroundToolRunner(
+        create_agent(model, middleware=[limit, middleware], checkpointer=InMemorySaver()),
+        middleware,
+        thread_id="thread",
+    )
+    initial = await runner.ainvoke({"messages": [HumanMessage("Render a draft")]})
+    receipt = next(msg for msg in initial["messages"] if isinstance(msg, ToolMessage))
+    assert await middleware.run_one()
+    assert await runner.deliver_ready() is None
+    assert await runner.deliver_ready() is None
+    assert await runner.job_status(json.loads(receipt.text)["job_id"]) is not None
+
+    # Raising the limit alone does not turn the watcher into an automatic retry loop.
+    limit.thread_limit = 3
+    assert await runner.deliver_ready() is None
+    delivered = await runner.deliver_ready(retry=True)
+    assert delivered is not None
+    assert (
+        sum(
+            isinstance(msg, HumanMessage) and (msg.id or "").startswith("background-result:")
+            for msg in delivered["messages"]
+        )
+        == 1
+    )
+    assert await runner.deliver_ready() is None
