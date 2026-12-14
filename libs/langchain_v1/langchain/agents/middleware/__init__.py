@@ -4,6 +4,11 @@ from langgraph.runtime import Runtime
 
 from langchain.agents.middleware._trace_policy import configure_trace_policy
 from langchain.agents.middleware.auto_mode import AutoModeMiddleware
+from langchain.agents.middleware.background_tools import (
+    BackgroundToolMiddleware,
+    BackgroundToolRunner,
+    SQLiteBackgroundToolBackend,
+)
 from langchain.agents.middleware.context_editing import ClearToolUsesEdit, ContextEditingMiddleware
 from langchain.agents.middleware.file_search import FilesystemFileSearchMiddleware
 from langchain.agents.middleware.human_in_the_loop import (
@@ -63,6 +68,8 @@ __all__ = [
     "AgentState",
     "AutoModeMiddleware",
     "BM25ToolRetriever",
+    "BackgroundToolMiddleware",
+    "BackgroundToolRunner",
     "ClearToolUsesEdit",
     "CodexSandboxExecutionPolicy",
     "ContextEditingMiddleware",
@@ -92,6 +99,7 @@ __all__ = [
     "ProviderToolSearchMiddleware",
     "RedactionRule",
     "Runtime",
+    "SQLiteBackgroundToolBackend",
     "ShellToolMiddleware",
     "SummarizationMiddleware",
     "TodoListMiddleware",

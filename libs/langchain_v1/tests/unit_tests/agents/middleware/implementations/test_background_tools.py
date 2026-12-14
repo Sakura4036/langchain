@@ -1,0 +1,253 @@
+"""Offline coverage for ordinary tools executing outside an agent run."""
+
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+from langchain.agents import create_agent
+from langchain.agents.middleware import (
+    BackgroundToolMiddleware,
+    BackgroundToolRunner,
+    HumanInTheLoopMiddleware,
+    SQLiteBackgroundToolBackend,
+)
+from tests.unit_tests.agents.model import FakeToolCallingModel
+
+
+async def test_agent_continues_and_idle_runner_delivers(tmp_path: Path) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    @tool
+    async def render(value: str) -> str:
+        """Render a draft."""
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return f"rendered {value}"
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [{"name": "background_render", "args": {"value": "chapter"}, "id": "call-1"}],
+            [],
+            [],
+            [],
+        ]
+    )
+    backend = SQLiteBackgroundToolBackend(tmp_path / "jobs.db")
+    middleware = BackgroundToolMiddleware(backend, tools=[render])
+    agent = create_agent(
+        model,
+        tools=[render],
+        middleware=[middleware],
+        checkpointer=InMemorySaver(),
+    )
+    runner = BackgroundToolRunner(agent, middleware, thread_id="thread")
+    initial = await asyncio.wait_for(runner.ainvoke({"messages": [HumanMessage("first")]}), 5)
+    assert sum(isinstance(m, ToolMessage) for m in initial["messages"]) == 1
+    assert calls == 0
+    worker = asyncio.create_task(middleware.run_one())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        response = await asyncio.wait_for(
+            runner.ainvoke({"messages": [HumanMessage("other question")]}), 5
+        )
+        assert "other question" in response["messages"][-1].text
+        assert not worker.done()
+        release.set()
+        assert await worker
+        delivered = await asyncio.wait_for(anext(runner.watch(poll_interval=0.01)), 5)
+        assert "rendered chapter" in delivered["messages"][-1].text
+        assert await runner.deliver_ready() is None
+        assert not await middleware.run_one()
+        assert calls == 1
+    finally:
+        release.set()
+        await asyncio.wait_for(worker, 5)
+
+
+async def test_reopened_backend_deduplicates_replayed_call(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    @tool
+    def render(value: str) -> str:
+        """Render a draft."""
+        calls.append(value)
+        return value
+
+    path = tmp_path / "jobs.db"
+    saver = InMemorySaver()
+
+    def build(thread_id: str) -> tuple[BackgroundToolRunner, BackgroundToolMiddleware]:
+        mw = BackgroundToolMiddleware(SQLiteBackgroundToolBackend(path), tools=[render])
+        model = FakeToolCallingModel(
+            tool_calls=[
+                [{"name": "background_render", "args": {"value": "one"}, "id": "stable-call"}],
+                [],
+                [],
+            ]
+        )
+        agent = create_agent(model, middleware=[mw], checkpointer=saver)
+        return BackgroundToolRunner(agent, mw, thread_id=thread_id), mw
+
+    runner, _ = build("owner")
+    await runner.ainvoke({"messages": [HumanMessage("submit")]})
+
+    # Recreate the middleware and worker against the same storage. A fresh thread
+    # intentionally reuses the provider call ID without accessing the owner's result.
+    rebuilt, worker = build("owner")
+    other, _ = build("other")
+    assert sorted(await asyncio.gather(worker.run_one(), worker.run_one())) == [False, True]
+    assert await other.deliver_ready() is None
+    assert await rebuilt.deliver_ready() is not None
+    assert await rebuilt.deliver_ready() is None
+
+    # Replaying the stable call on the same checkpointed thread cannot create
+    # a second worker job.
+    replay, worker = build("owner")
+    await replay.ainvoke({"messages": [HumanMessage("replay")]})
+    assert not await worker.run_one()
+    assert calls == ["one"]
+
+
+async def test_failed_job_is_delivered_without_leaking_exception(tmp_path: Path) -> None:
+    @tool
+    async def render(value: str) -> str:
+        """Render a draft."""
+        msg = f"private details: {value}"
+        raise RuntimeError(msg)
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [{"name": "background_render", "args": {"value": "sensitive"}, "id": "call-1"}],
+            [],
+            [],
+        ]
+    )
+    mw = BackgroundToolMiddleware(SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[render])
+    runner = BackgroundToolRunner(
+        create_agent(model, middleware=[mw], checkpointer=InMemorySaver()), mw, thread_id="thread"
+    )
+    await runner.ainvoke({"messages": [HumanMessage("submit")]})
+    assert await mw.run_one()
+    response = await runner.deliver_ready()
+    assert response is not None
+    final = response["messages"][-1].text
+    assert "RuntimeError" in final
+    assert "private details" not in final
+    assert await runner.deliver_ready() is None
+
+
+async def test_rejected_approval_never_dispatches(tmp_path: Path) -> None:
+    @tool
+    def render(value: str) -> str:
+        """Render a draft."""
+        return value
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [{"name": "background_render", "args": {"value": "one"}, "id": "call-1"}],
+            [],
+        ]
+    )
+    mw = BackgroundToolMiddleware(SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[render])
+    agent = create_agent(
+        model,
+        middleware=[HumanInTheLoopMiddleware(interrupt_on={"background_render": True}), mw],
+        checkpointer=InMemorySaver(),
+    )
+    runner = BackgroundToolRunner(agent, mw, thread_id="thread")
+    await runner.ainvoke({"messages": [HumanMessage("submit")]})
+    assert (await agent.aget_state({"configurable": {"thread_id": "thread"}})).interrupts
+    assert not await mw.run_one()
+    assert await runner.deliver_ready() is None
+    await runner.ainvoke(Command(resume={"decisions": [{"type": "reject"}]}))
+    assert not await mw.run_one()
+
+
+async def test_foreground_tool_remains_available(tmp_path: Path) -> None:
+    @tool
+    def render(value: str) -> str:
+        """Render a draft."""
+        return f"foreground {value}"
+
+    model = FakeToolCallingModel(
+        tool_calls=[[{"name": "render", "args": {"value": "draft"}, "id": "call-1"}], []]
+    )
+    mw = BackgroundToolMiddleware(SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[render])
+    runner = BackgroundToolRunner(
+        create_agent(model, tools=[render], middleware=[mw], checkpointer=InMemorySaver()),
+        mw,
+        thread_id="thread",
+    )
+    response = await runner.ainvoke({"messages": [HumanMessage("render now")]})
+    assert "foreground draft" in response["messages"][-1].text
+    assert not await mw.run_one()
+
+
+@pytest.mark.parametrize("protocol", ["chat-completions", "responses", "messages"])
+async def test_completed_run_can_be_serialized_for_common_protocols(
+    tmp_path: Path, protocol: str
+) -> None:
+    """No provider needs a native asynchronous tool flag or a second tool response."""
+
+    @tool
+    def render(value: str) -> str:
+        """Render a draft."""
+        return f"completed {value}"
+
+    model = FakeToolCallingModel(
+        tool_calls=[
+            [{"name": "background_render", "args": {"value": "draft"}, "id": "call-1"}],
+            [],
+            [],
+        ]
+    )
+    mw = BackgroundToolMiddleware(SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[render])
+    runner = BackgroundToolRunner(
+        create_agent(model, middleware=[mw], checkpointer=InMemorySaver()),
+        mw,
+        thread_id="thread",
+    )
+    await runner.ainvoke({"messages": [HumanMessage("render")]})
+    assert await mw.run_one()
+    response = await runner.deliver_ready()
+    assert response is not None
+    messages = response["messages"][:-1]
+
+    if protocol == "messages":
+        anthropic = pytest.importorskip("langchain_anthropic")
+        adapter = anthropic.ChatAnthropic(model="offline-test", api_key="offline-placeholder")
+        payload = adapter._get_request_payload(messages)
+        blocks = [
+            block
+            for message in payload["messages"]
+            for block in message["content"]
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+        ]
+        assert len(blocks) == 1
+    else:
+        adapter = ChatOpenAI(
+            model="offline-test",
+            api_key="offline-placeholder",
+            use_responses_api=protocol == "responses",
+            client=Mock(),
+            async_client=Mock(),
+            root_client=Mock(),
+            root_async_client=Mock(),
+        )
+        payload = adapter._get_request_payload(messages)
+        if protocol == "responses":
+            assert sum(item.get("type") == "function_call_output" for item in payload["input"]) == 1
+        else:
+            assert sum(message["role"] == "tool" for message in payload["messages"]) == 1
+    assert "completed draft" in json.dumps(payload)
