@@ -6,6 +6,12 @@ the middleware to expose a `background_` variant. Register the original on
 the agent too if the model should be able to choose between foreground and
 background execution. Unregistered tools are unaffected.
 
+Tools must return JSON content. Tools using `response_format="content_and_artifact"`
+are rejected because worker execution would discard their artifacts. Return a
+JSON artifact reference as content instead. The generated alias must not be
+`background_tool_status`, which is reserved for job lookup; a tool named
+`tool_status` must be renamed before registration.
+
 ```python
 from pathlib import Path
 
