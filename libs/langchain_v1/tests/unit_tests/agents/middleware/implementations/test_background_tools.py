@@ -438,3 +438,25 @@ async def test_background_rejects_same_name_replacement(tmp_path: Path) -> None:
     )
     assert rejection.status == "error"
     assert not await middleware.run_one()
+
+
+def test_background_rejects_status_alias_collision(tmp_path: Path) -> None:
+    @tool
+    def tool_status() -> str:
+        """Read application status."""
+        return "ready"
+
+    with pytest.raises(ValueError, match=r"reserved.*background_tool_status"):
+        BackgroundToolMiddleware(
+            SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[tool_status]
+        )
+
+
+def test_background_rejects_content_and_artifact_tools(tmp_path: Path) -> None:
+    @tool(response_format="content_and_artifact")
+    def render() -> tuple[str, dict[str, str]]:
+        """Render a document with an artifact reference."""
+        return "Rendered", {"uri": "document.pdf"}
+
+    with pytest.raises(ValueError, match="content_and_artifact"):
+        BackgroundToolMiddleware(SQLiteBackgroundToolBackend(tmp_path / "jobs.db"), tools=[render])

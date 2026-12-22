@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_STATUS_TOOL_NAME = "background_tool_status"
 
 
 __all__ = [
@@ -168,6 +169,8 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
     Args:
         backend: Shared durable job and result backend.
         tools: Explicitly allowed tools whose arguments and outputs are JSON data.
+            Only the content response format is supported. The generated alias
+            must not use the reserved name `background_tool_status`.
         cooperative_cancel_tools: Names of registered tools that can stop cooperatively.
         allow_agent_cancel: Expose cancellation to the agent.
             Keep disabled if cancellation must be performed by the user-facing application.
@@ -201,6 +204,12 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
             if not isinstance(tool, StructuredTool) or tool.return_direct:
                 msg = "Background tools must be StructuredTool instances without return_direct"
                 raise ValueError(msg)
+            if tool.response_format == "content_and_artifact":
+                msg = (
+                    "Background tools do not support content_and_artifact; "
+                    "return a JSON artifact reference as content instead"
+                )
+                raise ValueError(msg)
             schema = tool.tool_call_schema
             if not isinstance(schema, type) or not issubclass(schema, BaseModel):
                 msg = "Background tools require a Pydantic input schema"
@@ -213,6 +222,9 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
                 msg = "Background tools cannot require injected graph arguments"
                 raise ValueError(msg)
             alias = f"background_{tool.name}"
+            if alias == _STATUS_TOOL_NAME:
+                msg = f"Background tool alias is reserved: {alias}"
+                raise ValueError(msg)
             if alias in self._registry:
                 msg = f"Duplicate background tool alias: {alias}"
                 raise ValueError(msg)
@@ -241,7 +253,7 @@ class BackgroundToolMiddleware(AgentMiddleware[_BackgroundState, Any, Any]):
         self.tools.append(
             StructuredTool.from_function(
                 coroutine=self._status_tool,
-                name="background_tool_status",
+                name=_STATUS_TOOL_NAME,
                 description="Check a background job in the current thread by ID.",
             )
         )
